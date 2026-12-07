@@ -433,16 +433,76 @@ class Pages(SimpleTestCase):
         self.assertIsNone(acc["hp-1"]["history"])
         self.assertEqual(len(acc), len(many), "every key the page registered gets an answer")
 
+    def test_hub_down_note_is_the_same_on_the_server_and_live(self):
+        """The note the server draws and the one the guard adds when the hub goes away later (and keeps beside
+        data the deadline cleared) say the same thing, in the same element."""
+        js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
+        words = re.search(r'var HUBDOWN = "([^"]+)"', js).group(1)
+        for fixture, view, args in (("hub_unreachable", views.index, ()), ("hub_unreachable", views.detail, ("rheem-wh",))):
+            body = self.page(view, fixture, ADMIN, *args)
+            note = re.search(r'<div class="ha-note ha-note-warn ha-hubdown"[^>]*>.*?</div>', body)
+            self.assertIsNotNone(note, f"{view.__name__}: no hub-down note")
+            self.assertEqual(visible_text(note.group(0)).strip(), words)
+        clear = js[js.index("function clearMain("):js.index("function clearDerived(")]
+        self.assertIn('$(".ha-hubdown", main) ? hubDownNote()', clear, "clearing the page keeps the hub-down note")
+        self.assertEqual(re.search(r'var SPARK_CANT = "([^"]+)"', js).group(1), "24 h trend · Couldn't load just now")
+
     def test_page_js_counts_only_true_as_verified_and_clears_at_the_deadline(self):
         js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
         apply_ = js[js.index("function guardApply(j)"):js.index("window.haGuard")]
-        self.assertIn('acc[k].read === true) { stamp("r:"', apply_)
-        self.assertIn('acc[k].history === true) { stamp("h:"', apply_)
-        self.assertEqual(apply_.count("stamp("), 2, "nothing but an explicit true stamps a key")
+        self.assertIn("acc[k].read === true) ok(KINDS.read, k)", apply_)
+        self.assertIn("acc[k].history === true) ok(KINDS.history, k)", apply_)
+        self.assertIn('j.role === "admin" && j.rev !== null', apply_, "admin is vouched for only by a reachable hub")
+        self.assertEqual(apply_.count("stamp("), 1, "nothing but ok() (an explicit yes) stamps a registration")
+        # Round 4: the deadline runs on its own clock, and a poll can't hang past the next one.
         poll = js[js.index("function poll()"):js.index("function schedule()")]
-        self.assertLess(poll.index("sweep()"), poll.index("if (!j) return null"),
-                        "the deadline sweep runs even when the poll got no answer")
-        self.assertIn('oldestFirst("h:"', js[js.index("function guardQuery()"):js.index("var CANT")])
+        self.assertNotIn("sweep()", poll, "the sweep must not wait on a poll")
+        self.assertIn("setInterval(function () { if (denied) clearInterval(sweepTimer); else sweep(); }, 1000)", js)
+        gp = js[js.index("function guardPoll()"):js.index("function poll()")]
+        self.assertIn("signal: ctl ? ctl.signal", gp)
+        lim = {k: int(v) for k, v in re.findall(r"(POLL_MS|POLL_TIMEOUT_MS) = (\d+)", js)}
+        self.assertLess(lim["POLL_TIMEOUT_MS"], lim["POLL_MS"], "a poll gives up before the next is due")
+        self.assertIn('oldestFirst(KINDS.history.p', js[js.index("function guardQuery()"):js.index("function unverified(")])
+
+    def test_every_registration_kind_goes_through_the_one_expiry_path(self):
+        """Every data-guard-<kind> a template or the page registers is in KINDS, has an expire(), and the sweep,
+        the first stamps and unverified() walk KINDS rather than naming kinds, so a new kind can't be missed."""
+        here = pathlib.Path(views.__file__).parent
+        js = (here / "static/home_appliances/app.js").read_text()
+        sources = js + "".join(t.read_text() for t in (here / "templates").rglob("*.html"))
+        used = set(re.findall(r"data-guard-([a-z]+)", sources)) - {"deadline", "derived"}
+        kinds_src = js[js.index("var KINDS = {"):js.index("function eachKind(")]
+        declared = dict(re.findall(r'(\w+): \{ attr: "data-guard-([a-z]+)"', kinds_src))
+        self.assertEqual(set(declared.values()), used, "a registration kind isn't in KINDS (or KINDS has a dead one)")
+        self.assertEqual(kinds_src.count("expire: function"), len(declared), "every kind has its expire()")
+        self.assertGreaterEqual(len(declared), 3)
+        sweep = js[js.index("function sweep()"):js.index("function guardApply(")]
+        self.assertIn("eachKind(", sweep)
+        self.assertNotRegex(sweep, r'"[rha]:"|data-guard-(read|history|admin)', "the sweep names no kind of its own")
+        unv = js[js.index("function unverified("):js.index("function sweep()")]
+        self.assertIn("K.expire(key)", unv)
+        stamps = js[js.index("function eachKind("):js.index("function guardQuery()")]
+        self.assertIn("eachKind(", stamps, "every kind gets its first stamp at load")
+        # What's drawn from several registrations goes with any of them.
+        for k in ("read", "admin"):
+            body = kinds_src[kinds_src.index(f"{k}: {{ attr"):]
+            self.assertIn("clearDerived()", body[:body.index("} }")])
+        self.assertIn("clearDerived()", js[js.index("function dropRead("):js.index("function dropHistory(")])
+
+    def test_admin_content_is_registered(self):
+        for fixture in ("hub_incident", "sp_like"):
+            body = self.page(views.index, fixture, ADMIN)
+            main = re.search(r"<main[^>]*>", body).group(0)
+            self.assertIn('data-guard-admin="admin"', main)
+        body = self.page(views.index, "hub_incident", ADMIN)
+        self.assertIn("ha-hubinc", body, "the fixture shows a hub incident to expire")
+        self.assertIn('class="ha-summary" aria-live="polite" data-guard-derived', body)
+
+    def test_an_unreachable_hub_vouches_for_no_history(self):
+        acc = self.guard_rev("hub_unreachable", "arctic-hp1,rheem-wh", keys="arctic-hp1")
+        self.assertIs(acc["arctic-hp1"]["read"], True, "reads come from the cached view")
+        self.assertIsNone(acc["arctic-hp1"]["history"])
+        self.assertIsNone(acc["rheem-wh"]["history"])
 
     def test_page_js_drops_data_on_denial_and_never_defers_it(self):
         """The browser behaviour is proven by tools/shots/browser_checks.py on builder; this pins the contract
@@ -943,12 +1003,16 @@ class Charts(SimpleTestCase):
                 out = charts.render(hub, a, view, "tank", "24h", width, phone)
                 svg = out["svg"]
                 x1 = float(re.search(r'data-x1="([\d.]+)"', svg).group(1))
-                # The last 40 minutes are too short for "Electric" at these widths: it goes under the band, at
-                # the plot's right edge (ux §4), rather than over it.
-                cur = re.search(r'<text class="bt bu" x="([\d.]+)"[^>]*text-anchor="end"[^>]*>([^<]+)<', svg)
+                # The last 40 minutes are too short for "Electric": it moves out of the band (ux §4), into the
+                # end-label column on the wall and under the band at the plot's right edge on phone.
+                if phone:
+                    cur = re.search(r'<text class="bt bu" x="([\d.]+)"[^>]*text-anchor="end"[^>]*>([^<]+)<', svg)
+                    self.assertAlmostEqual(float(cur.group(1)), x1, places=0)
+                else:
+                    cur = re.search(r'<text class="bt be" x="([\d.]+)"[^>]*text-anchor="start"[^>]*>([^<]+)<', svg)
+                    self.assertGreater(float(cur.group(1)), x1)
                 self.assertIsNotNone(cur, "the current mode is labelled")
                 self.assertEqual(cur.group(2), "Electric")
-                self.assertAlmostEqual(float(cur.group(1)), x1, places=0)
 
         class Hub:
             def series(self, key, sensor, since, until, step):
@@ -1208,6 +1272,28 @@ class GenericContracts(SimpleTestCase):
                           ("turbo_boost", labels.words("turbo_boost"), "", True), ("vac", "Away", "", False)])
         # No declared list: the contract's own enum (water_heater/1 names the five modes).
         self.assertEqual([o["value"] for o in present.mode_options("water_heater/1", {}, None)], list(labels.MODE_ORDER))
+
+    def test_wall_band_word_sits_in_the_end_label_column(self):
+        """Wall: a last segment too short for its word puts the word at the line labels' x, centred on the band,
+        with no extra height and nothing drawn below the band (ux §4)."""
+        hub = hubdata.FixtureHub("sp_like", now=NOW)
+        view = hub.view(ADMIN)
+        a = present.find(view, "rheem-wh")
+        for width in (1920, 1280):
+            with self.subTest(width=width):
+                svg = charts.render(hub, a, view, "tank", "24h", width, False)["svg"]
+                height = float(re.search(r'<svg[^>]* height="([\d.]+)"', svg).group(1))
+                lab = re.search(r'<text class="lab1" x="([\d.]+)"', svg)
+                be = re.search(r'<text class="bt be" x="([\d.]+)" y="([\d.]+)"[^>]*font-size="16"[^>]*>Electric<', svg)
+                self.assertIsNotNone(be, "the word isn't in the end-label column")
+                self.assertGreaterEqual(float(be.group(1)), float(lab.group(1)) - 0.5)
+                band_y, band_h = map(float, re.search(r'<rect x="[\d.]+" y="([\d.]+)" width="[\d.]+" height="(30)" fill=', svg).groups())
+                self.assertTrue(band_y < float(be.group(2)) < band_y + band_h, "centred on the band")
+                self.assertNotIn("bt bu", svg)
+                below = [float(y) for y in re.findall(r'<text[^>]* y="([\d.]+)"', svg) if float(y) > band_y + band_h + 1]
+                self.assertEqual(below, [], "nothing is drawn below the band")
+                self.assertLessEqual(band_y + band_h, height)
+                self.assertLess(height - (band_y + band_h), charts.UNDER_H, "no extra height on the wall")
 
     def test_two_connector_modes_get_two_colours(self):
         hub = hubdata.FixtureHub("two_custom_modes", now=NOW)

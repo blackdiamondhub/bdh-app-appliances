@@ -358,70 +358,53 @@
     $$("[" + attr + "]").forEach(function (el) { var k = el.getAttribute(attr); if (k && !seen[k]) { seen[k] = 1; out.push(k); } });
     return out;
   }
-  /* Every key the page shows has a last-verified time (review round 3). Only an explicit true from the hub
-     verifies it; false drops it; null ("not checked this time") verifies nothing. A key not verified within
-     the deadline is cleared as if denied, showing "Couldn't load just now" until a check passes (then the page
-     reloads to redraw it). History is asked about oldest-verified first, so a short budget goes round-robin. */
+  /* Every registration has a last-verified time (reviews round 3 and 4). Only an explicit yes from the app
+     verifies it; a no drops it; null, no answer, a 503 or a poll that never comes back verify nothing. A
+     registration not verified within the deadline is cleared as if denied, by its kind's expire(), showing
+     "Couldn't load just now" until a check passes (then the page reloads to redraw it). The deadline sweep runs
+     on its own clock, never waiting on a fetch. History is asked about oldest-verified first (round-robin). */
   var verifiedAt = {}, stale = {};
   function deadline() { return +(main.getAttribute("data-guard-deadline") || 30000); }
   function stamp(kind, key, t) { verifiedAt[kind + key] = t; }
-  (function () {
-    var t = Date.now();
-    registered("data-guard-read").forEach(function (k) { stamp("r:", k, t); });
-    registered("data-guard-history").forEach(function (k) { stamp("h:", k, t); });
-  })();
   function oldestFirst(kind, keys) {
     return keys.map(function (k, i) { return [verifiedAt[kind + k] || 0, i, k]; })
       .sort(function (x, y) { return x[0] - y[0] || x[1] - y[1]; }).map(function (x) { return x[2]; });
   }
-  function guardQuery() {
-    var q = [], reads = registered("data-guard-read"), hist = oldestFirst("h:", registered("data-guard-history"));
-    if (reads.length) q.push("keys=" + reads.map(encodeURIComponent).join(","));
-    if (hist.length) q.push("h=" + hist.map(encodeURIComponent).join(","));
-    return q.length ? "?" + q.join("&") : "";
-  }
   var CANT = "Couldn't load just now.";
+  var SPARK_CANT = "24 h trend · Couldn't load just now";
+  /* The hub-down note: the same words as the server's (tests pin it). It stays up beside data the deadline
+     cleared, so the page says why, and it appears live when the hub goes away after the page was drawn. */
+  var HUBDOWN = "Can't reach the hub right now. Trying again.";
+  function hubDownNote() {
+    return '<div class="ha-note ha-note-warn ha-hubdown" role="status" data-live><svg class="ha-ic" aria-hidden="true">' +
+      '<use href="#ha-i-clock"/></svg><span class="ha-grow">' + HUBDOWN + "</span></div>";
+  }
+  function setHubDown(on) {
+    if (main.hasAttribute("data-down")) return;  /* nothing drawn: the page's own big hub-down state says it */
+    var n = $(".ha-hubdown", main);
+    if (on && !n) {
+      var at = $(".ha-dhead", main) || $("h1", main);
+      if (at) at.insertAdjacentHTML("afterend", hubDownNote()); else main.insertAdjacentHTML("afterbegin", hubDownNote());
+    } else if (!on && n && n.hasAttribute("data-live")) n.parentNode.removeChild(n);
+  }
   function checkingLine() {
     return '<p class="ha-empty-line ha-checking-line" role="status">' + CANT +
       ' <button type="button" class="ha-btn ha-btn-ghost ha-retry" data-ha-retry>Try again</button></p>';
   }
-  /* Not verified in time: the data goes (the element stays registered, so the guard keeps asking). */
-  function unverified(kind, key) {
-    if (stale[kind + key]) return;
-    stale[kind + key] = true;
-    if (kind === "h:") {
-      lastAsk = "";
-      $$(sel("data-guard-history", key)).forEach(function (el) {
-        if (el.classList.contains("ha-history")) {
-          chartUrl = null; clearTimeout(chartTimer);
-          $$(".ha-chartbox, .ha-chips, .ha-noaccess-line", el).forEach(function (n) { n.parentNode.removeChild(n); });
-          if (!$(".ha-checking-line", el)) el.insertAdjacentHTML("beforeend", checkingLine());
-        } else {
-          el.innerHTML = '<span class="ha-spark-msg" role="status">' + CANT + "</span>"; el.classList.add("ha-spark-checking");
-        }
-      });
-      return;
-    }
-    $$(sel("data-guard-read", key)).forEach(function (el) {
-      staged = false; sheetOpen = false;
-      if (el === main) {
-        chartUrl = null; clearTimeout(chartTimer);
-        main.innerHTML = '<section class="ha-down" role="status"><p class="ha-empty-big">' + CANT + "</p>" +
-          '<p class="ha-muted">This page keeps trying by itself.</p>' +
-          '<button type="button" class="ha-btn" data-ha-retry>Try now</button></section>';
-      } else {
-        el.innerHTML = '<p class="ha-empty-line ha-checking-line" role="status">' + CANT + "</p>";
-        el.removeAttribute("href");
-      }
-    });
+  /* The whole page can't be vouched for: everything goes but the hub-down note, which says why. */
+  function clearMain() {
+    chartUrl = null; clearTimeout(chartTimer); staged = false; sheetOpen = false;
+    var down = $(".ha-hubdown", main) ? hubDownNote() : "";
+    main.innerHTML = down + '<section class="ha-down" role="status"><p class="ha-empty-big">' + CANT + "</p>" +
+      '<p class="ha-muted">This page keeps trying by itself.</p>' +
+      '<button type="button" class="ha-btn" data-ha-retry>Try now</button></section>';
   }
-  function sweep() {
-    if (denied) return;
-    var now = Date.now(), limit = deadline();
-    registered("data-guard-read").forEach(function (k) { if (now - (verifiedAt["r:" + k] || 0) > limit) unverified("r:", k); });
-    registered("data-guard-history").forEach(function (k) { if (now - (verifiedAt["h:" + k] || 0) > limit) unverified("h:", k); });
+  /* What's drawn from several registrations (the overview's summary): goes when any of them does. */
+  function clearDerived() {
+    $$("[data-guard-derived]").forEach(function (el) { if (el.parentNode) el.parentNode.removeChild(el); });
   }
   function dropRead(key) {
+    clearDerived();
     $$(sel("data-guard-read", key)).forEach(function (el) {
       if (el === main) denyAll(false); else if (el.parentNode) el.parentNode.removeChild(el);
     });
@@ -435,35 +418,108 @@
       } else if (el.parentNode) el.parentNode.removeChild(el);
     });
   }
+  /* Every kind of registration, and how its data goes when it can't be verified in time. The sweep, the
+     first stamps and the query all walk this table, so a kind added here is covered everywhere (a test
+     fails if a template registers a kind that isn't in it). */
+  var KINDS = {
+    read: { attr: "data-guard-read", p: "r:", expire: function (key) {
+      clearDerived();
+      $$(sel("data-guard-read", key)).forEach(function (el) {
+        if (el === main) { clearMain(); return; }
+        staged = false; sheetOpen = false;
+        el.innerHTML = '<p class="ha-empty-line ha-checking-line" role="status">' + CANT + "</p>";
+        el.removeAttribute("href");
+      });
+    } },
+    history: { attr: "data-guard-history", p: "h:", expire: function (key) {
+      lastAsk = "";
+      $$(sel("data-guard-history", key)).forEach(function (el) {
+        if (el.classList.contains("ha-history")) {
+          chartUrl = null; clearTimeout(chartTimer);
+          $$(".ha-chartbox, .ha-chips, .ha-noaccess-line", el).forEach(function (n) { n.parentNode.removeChild(n); });
+          if (!$(".ha-checking-line", el)) el.insertAdjacentHTML("beforeend", checkingLine());
+        } else {
+          el.innerHTML = '<span class="ha-spark-msg" role="status">' + SPARK_CANT + "</span>";
+          el.classList.add("ha-spark-checking");
+        }
+      });
+    } },
+    /* Admin-only content (the hub's own incidents, found appliances, edits): the role is vouched for only by an
+       answer from a reachable hub. */
+    admin: { attr: "data-guard-admin", p: "a:", expire: function (key) {
+      clearDerived();
+      $$(sel("data-guard-admin", key)).forEach(function (el) {
+        if (el === main) clearMain(); else if (el.parentNode) el.parentNode.removeChild(el);
+      });
+    } }
+  };
+  function eachKind(fn) { Object.keys(KINDS).forEach(function (name) { fn(name, KINDS[name]); }); }
+  (function () {
+    var t = Date.now();
+    eachKind(function (name, K) { registered(K.attr).forEach(function (k) { stamp(K.p, k, t); }); });
+  })();
+  function guardQuery() {
+    var q = [], reads = registered(KINDS.read.attr), hist = oldestFirst(KINDS.history.p, registered(KINDS.history.attr));
+    if (reads.length) q.push("keys=" + reads.map(encodeURIComponent).join(","));
+    if (hist.length) q.push("h=" + hist.map(encodeURIComponent).join(","));
+    return q.length ? "?" + q.join("&") : "";
+  }
+  /* The one expiry path: not verified in time, cleared by its kind (the element stays registered where it
+     can, so the guard keeps asking). */
+  function unverified(name, key) {
+    var K = KINDS[name];
+    if (stale[K.p + key]) return;
+    stale[K.p + key] = true;
+    K.expire(key);
+  }
+  function sweep() {
+    if (denied) return;
+    var now = Date.now(), limit = deadline();
+    eachKind(function (name, K) {
+      registered(K.attr).forEach(function (k) { if (!denied && now - (verifiedAt[K.p + k] || 0) > limit) unverified(name, k); });
+    });
+  }
   /* What the guard does with an answer. Denials first, before anything can defer them; then the stamps. */
   function guardApply(j) {
     if (main.hasAttribute("data-guard-admin") && j.role && j.role !== "admin") { denyAll(true); return; }
     var acc = j.access || {}, now = Date.now(), back = false;
+    function ok(K, k) { stamp(K.p, k, now); if (stale[K.p + k]) back = true; }
     Object.keys(acc).forEach(function (k) {
       if (denied) return;
       if (acc[k].read === false) { dropRead(k); return; }
       if (acc[k].history === false) dropHistory(k);
-      if (acc[k].read === true) { stamp("r:", k, now); if (stale["r:" + k]) back = true; }
-      if (acc[k].history === true) { stamp("h:", k, now); if (stale["h:" + k]) back = true; }
+      if (acc[k].read === true) ok(KINDS.read, k);
+      if (acc[k].history === true) ok(KINDS.history, k);
     });
+    if (!denied && j.role === "admin" && j.rev !== null && j.rev !== undefined) {
+      registered(KINDS.admin.attr).forEach(function (k) { ok(KINDS.admin, k); });
+    }
     if (back && !denied) window.location.reload();  /* verified again: redraw it from the server */
   }
-  window.haGuard = { verifiedAt: verifiedAt, stale: stale };  /* read by the browser checks */
+  window.haGuard = { verifiedAt: verifiedAt, stale: stale, kinds: Object.keys(KINDS) };  /* read by the browser checks */
+  /* A poll gives up before the next one is due, so a stalled request can't pile up (the sweep never waits). */
+  var POLL_MS = 5000, POLL_TIMEOUT_MS = 4000, polling = false;
   function guardPoll() {
-    if (!revUrl || denied) return Promise.resolve(null);
-    return fetch(revUrl + guardQuery(), { credentials: "same-origin" }).then(function (r) {
+    if (!revUrl || denied || polling) return Promise.resolve(null);
+    polling = true;
+    var ctl = window.AbortController ? new AbortController() : null;
+    var giveUp = ctl ? setTimeout(function () { ctl.abort(); }, POLL_TIMEOUT_MS) : null;
+    return fetch(revUrl + guardQuery(), { credentials: "same-origin", signal: ctl ? ctl.signal : undefined }).then(function (r) {
       if (refused(r)) { denyAll(false); return null; }
-      return r.ok ? r.json() : null;
-    }).then(function (j) {
-      if (!j || j.rev === undefined || denied) return null;
+      return r.ok ? r.json() : false;
+    }).catch(function () { return false; }).then(function (j) {
+      clearTimeout(giveUp); polling = false;
+      if (denied || j === null) return null;
+      /* No answer, or the app can't reach the hub: say so (the deadline clears what can't be checked). */
+      if (!j || j.rev === undefined) { setHubDown(true); return null; }
+      setHubDown(j.rev === null || !!j.unreachable);
       guardApply(j);
       return denied ? null : j;
-    }).catch(function () { return null; });
+    }).catch(function () { clearTimeout(giveUp); polling = false; return null; });
   }
   function poll() {
     if (document.hidden) return Promise.resolve(null);
     return guardPoll().then(function (j) {
-      sweep();  /* whatever the answer (or none): anything not verified in time goes */
       if (!j) return null;
       if (main.hasAttribute("data-down")) { if (j.rev !== null && !j.unreachable) window.location.reload(); return j; }
       if (String(j.rev) === String(rev) && (!j.role || j.role === pageRole)) return j;
@@ -472,7 +528,9 @@
       return j;
     });
   }
-  function schedule() { clearInterval(timer); timer = document.hidden || denied ? null : setInterval(poll, 5000); }
+  function schedule() { clearInterval(timer); timer = document.hidden || denied ? null : setInterval(poll, POLL_MS); }
+  /* The deadline runs on its own clock, hidden tab or not: no fetch (stalled, failing or paused) can hold it. */
+  var sweepTimer = setInterval(function () { if (denied) clearInterval(sweepTimer); else sweep(); }, 1000);
   document.addEventListener("visibilitychange", function () {
     schedule();
     if (!document.hidden) poll().then(function (j) { if (j) refetchCharts(); });

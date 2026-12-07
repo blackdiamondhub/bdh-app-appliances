@@ -244,13 +244,16 @@ def _band_colour(v, palette=None):
 
 #: The current value's word under the band (when its segment is too short for it): size and the height it adds.
 UNDER_SIZE, UNDER_H = 13, 18
+END_SIZE = 16  # the wall's band word in the end-label column (bold, label colour)
 
 
-def _band_svg(segments, since, until, f, y, h, sensor, phone, a=None):
+def _band_svg(segments, since, until, f, y, h, sensor, phone, a=None, label_x=None, width=None):
     """``(svg, extra height)``: the band under the axis. Gaps say "No data"; the current value is labelled at
     the band's right end (like the lines' end labels). When its segment is too short for the word, the word
-    goes under the band, right-aligned at the plot's edge, and the chart grows by :data:`UNDER_H`: nothing
-    is ever painted over the band (an older short segment, a Boost hour, stays visible)."""
+    moves out of the band, so nothing is ever painted over it (an older short segment, a Boost hour, stays
+    visible): on the wall into the end-label column (``label_x``, the line labels' x), centred on the band,
+    16 px bold, no extra height; on phone (no such column) under the band, right-aligned at the plot's edge,
+    13 px muted, and the chart grows by :data:`UNDER_H` (ux §4)."""
     palette = band_palette(a, sensor, segments)
     span = (until - since).total_seconds()
     pw = f["x1"] - f["x0"]
@@ -277,7 +280,12 @@ def _band_svg(segments, since, until, f, y, h, sensor, phone, a=None):
         word, ink = words[-1][2], words[-1][3]
         if word:
             tw = len(word) * size * 0.58 + 12
-            if tw > w:  # too short for its word: the word goes under the band, never over it
+            if tw > w and label_x is not None and not phone:  # wall: the end-label column, beside the band
+                ew = len(word) * END_SIZE * 0.6
+                x = max(f["x1"] + 4, min(label_x, (width or label_x + ew) - ew - 2))
+                out.append(f'<text class="bt be" x="{x:.1f}" y="{y + h / 2 + END_SIZE * 0.36:.1f}" '
+                           f'text-anchor="start" font-size="{END_SIZE}">{escape(word)}</text>')
+            elif tw > w:  # phone: under the band, never over it
                 extra = UNDER_H
                 out.append(f'<text class="bt bu" x="{f["x1"]:.1f}" y="{y + h + UNDER_SIZE + 2:.1f}" '
                            f'text-anchor="end" font-size="{UNDER_SIZE}">{escape(word)}</text>')
@@ -602,7 +610,8 @@ def _render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None
     if band:
         segs = hub.segments(a["key"], band, since, until) if _reported(a, [band]) else [
             [since.timestamp(), until.timestamp(), None]]
-        band_svg, extra = _band_svg(segs, since, until, f, band_y, band_h, band, phone, a)
+        band_svg, extra = _band_svg(segs, since, until, f, band_y, band_h, band, phone, a,
+                                    label_x=None if phone else f["x1"] + r_w + 8, width=width)
         parts.append(band_svg)
         height += extra
         aria += f", with {_band_title(band).lower()} below"

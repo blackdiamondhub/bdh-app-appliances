@@ -5,7 +5,7 @@
 {% block extra_head %}{% include "home_appliances/_head.html" %}{% endblock %}
 {% block content %}
 {% include "home_appliances/_icons.html" %}
-<main class="ha-app ha-narrow" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}" data-guard-admin data-guard-read="{{ a.key }}">
+<main class="ha-app ha-narrow" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}" data-guard-admin="admin" data-guard-read="{{ a.key }}">
   <h1 class="visually-hidden">Changes to {{ card.name }}</h1>
   <a class="ha-back" href="{% url 'home_appliances_detail' a.key %}">‹ {{ card.name }}</a>
   <section class="ha-panel">

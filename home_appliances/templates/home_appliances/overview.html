@@ -5,7 +5,7 @@
 {% block extra_head %}{% include "home_appliances/_head.html" %}{% endblock %}
 {% block content %}
 {% include "home_appliances/_icons.html" %}
-<main class="ha-app" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}"{% if down %} data-down="1"{% endif %}{% if is_admin %} data-guard-admin{% endif %}>
+<main class="ha-app" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}"{% if down %} data-down="1"{% endif %}{% if is_admin %} data-guard-admin="admin"{% endif %}>
   <h1 class="visually-hidden">Appliances</h1>
   {% if down %}
   <section class="ha-down" role="status">
@@ -15,11 +15,11 @@
     <button type="button" class="ha-btn" data-ha-retry>Try now</button>
   </section>
   {% elif unreachable %}
-  <div class="ha-note ha-note-warn" role="status"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg><span class="ha-grow">Can't reach the hub right now. Trying again.</span></div>
+  <div class="ha-note ha-note-warn ha-hubdown" role="status"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg><span class="ha-grow">Can't reach the hub right now. Trying again.</span></div>
   {% endif %}
   {% if ov %}
   {% if ov.summary %}
-  <section class="ha-summary" aria-live="polite">
+  <section class="ha-summary" aria-live="polite" data-guard-derived>
     {% include "home_appliances/_pill.html" with p=ov.summary.pill big=1 %}
     <div class="ha-grow"><div class="ha-big">{{ ov.summary.big }}</div><div class="ha-sub">{{ ov.summary.sub }}</div></div>
   </section>

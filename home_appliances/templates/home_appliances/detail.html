@@ -7,7 +7,7 @@
 {% include "home_appliances/_icons.html" %}
 {% with c=d.card %}
 <main class="ha-app ha-detail" data-tab-sel="{{ tab }}" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}"
-      data-chart-url="{% url 'home_appliances_chart' c.key %}" data-action-url="{% url 'home_appliances_action' %}" data-key="{{ c.key }}" data-guard-read="{{ c.key }}"{% if is_admin %} data-guard-admin{% endif %}>
+      data-chart-url="{% url 'home_appliances_chart' c.key %}" data-action-url="{% url 'home_appliances_action' %}" data-key="{{ c.key }}" data-guard-read="{{ c.key }}"{% if is_admin %} data-guard-admin="admin"{% endif %}>
   <h1 class="visually-hidden">{{ c.name }}</h1>
   <a class="ha-back" href="{% url 'home_appliances_index' %}">‹ All appliances</a>
   <div class="ha-dhead">
@@ -18,7 +18,7 @@
     {% if c.as_of %}<span class="ha-asof">{% if c.as_of_clock %}<span class="ha-asof-ic"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg>{{ c.as_of }}</span>{% else %}{{ c.as_of }}{% endif %}</span>{% endif %}
   </div>
   {% if unreachable %}
-  <div class="ha-note ha-note-warn" role="status"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg><span class="ha-grow">Can't reach the hub right now. Trying again.</span></div>
+  <div class="ha-note ha-note-warn ha-hubdown" role="status"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg><span class="ha-grow">Can't reach the hub right now. Trying again.</span></div>
   {% endif %}
 
   <nav class="ha-tabs" aria-label="Sections" role="tablist">

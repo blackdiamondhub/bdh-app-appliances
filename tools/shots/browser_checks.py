@@ -43,7 +43,7 @@ class Check:
         self.page = self.ctx.new_page()
         self.errors, self.charts = [], []
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
-        self.page.on("console", lambda m: m.type == "error" and self.errors.append(m.text))
+        self.page.on("console", lambda m: m.type == "error" and "status of 503" not in m.text and self.errors.append(m.text))
         self.page.on("request", lambda r: CHART_URL.search(r.url) and self.charts.append(r.url))
         self.page.goto(BASE + query, wait_until="networkidle")
         self.page.wait_for_timeout(400)
@@ -63,6 +63,7 @@ class Check:
         assert [c["value"] for c in self.ctx.cookies() if c["name"] == name] == [value]
 
     def close(self):
+        self.page.unroute_all(behavior="ignoreErrors")  # a pending (stalled) route mustn't outlive its check
         if self.errors:
             self.failures.append(f"script errors: {self.errors[:3]}")
         self.ctx.close()
@@ -230,21 +231,99 @@ def null_is_never_a_pass(browser):
     c = Check(browser, "null history for one key clears it at the deadline", WALL, "?fx=sp_like&as=admin")
 
     def rewrite(route):
-        body = route.fetch().json()
+        try:
+            body = route.fetch().json()
+        except Exception:  # the check is closing
+            return
         for k, v in (body.get("access") or {}).items():
             if k == "arctic-hp1" and "history" in v:
                 v["history"] = None
         route.fulfill(json=body)
 
     c.page.route(re.compile(r"/api/rev(\?|$)"), rewrite)
-    c.page.evaluate("document.querySelector('main.ha-app').setAttribute('data-guard-deadline', '4000')")
-    c.page.wait_for_timeout(4000 + 2 * POLL_MS + 1000)
+    c.page.evaluate("document.querySelector('main.ha-app').setAttribute('data-guard-deadline', '8000')")
+    c.page.wait_for_timeout(8000 + 2 * POLL_MS + 1000)
     st = c.page.evaluate("() => window.haGuard.stale")
     c.expect(st.get("h:arctic-hp1") is True, f"a null answer counted as verified: stale={st}")
     c.expect(c.page.evaluate(GONE, "arctic-hp1"), "arctic-hp1's sparkline is still drawn")
     c.expect(not st.get("h:rheem-wh"), f"a confirmed key was cleared too: {st}")
     c.page.screenshot(path="/out/checking-overview-1920.png", full_page=False)
     return c.close()
+
+
+# -- review round 4: the deadline never waits on a fetch, and admin-only content expires too ------------
+
+SHORT = 8000  # ms: the page's 30 s deadline, shortened for the check; still past one poll (5 s) plus its answer
+LEFT_ON_OVERVIEW = """() => ({
+  sparks: document.querySelectorAll('.ha-spark svg').length,
+  cards: Array.from(document.querySelectorAll('.ha-card')).filter(c => !c.querySelector('.ha-checking-line')).length,
+  hubinc: document.querySelectorAll('.ha-hubinc').length,
+  summary: document.querySelectorAll('.ha-summary').length,
+  hubdown: !!document.querySelector('.ha-hubdown'),
+  text: (document.querySelector('main') || {}).innerText || ''
+})"""
+
+
+def _shorten(c):
+    c.page.evaluate(f"document.querySelector('main.ha-app').setAttribute('data-guard-deadline', '{SHORT}')")
+
+
+def _expect_cleared(c, label):
+    before = c.page.evaluate(LEFT_ON_OVERVIEW)
+    c.expect(before["hubinc"] == 1 and before["sparks"] > 0 and before["cards"] > 0, f"{label} before: {before}")
+    return before
+
+
+def stalled_poll(browser):
+    """The rev poll never comes back: the data and the admin-only hub incident still go by the deadline."""
+    c = Check(browser, "stalled poll: appliance and admin data clear by the deadline", WALL, "?fx=hub_incident&as=admin")
+    _expect_cleared(c, "stalled")
+    c.page.route(re.compile(r"/api/rev(\?|$)"), lambda route: None)  # never fulfilled
+    _shorten(c)
+    c.page.wait_for_timeout(SHORT + POLL_MS)
+    d = c.page.evaluate(LEFT_ON_OVERVIEW)
+    c.expect(d["sparks"] == 0 and d["cards"] == 0 and d["hubinc"] == 0 and d["summary"] == 0, f"after: data left: {d}")
+    c.expect("Couldn't load just now." in d["text"], f"after: no checking state: {d['text'][:160]!r}")
+    return c.close()
+
+
+def sustained_503(browser):
+    c = Check(browser, "sustained 503: appliance and admin data clear by the deadline", WALL, "?fx=hub_incident&as=admin")
+    _expect_cleared(c, "503")
+    c.page.route(re.compile(r"/api/rev(\?|$)"), lambda route: route.fulfill(status=503, body="busy"))
+    _shorten(c)
+    c.page.wait_for_timeout(SHORT + POLL_MS + 1000)
+    d = c.page.evaluate(LEFT_ON_OVERVIEW)
+    c.expect(d["sparks"] == 0 and d["cards"] == 0 and d["hubinc"] == 0 and d["summary"] == 0, f"after: data left: {d}")
+    c.expect(d["hubdown"], "after: the hub-down note isn't up beside the cleared data")
+    c.page.screenshot(path="/out/hubdown-503-overview-1920.png", full_page=False)
+    return c.close()
+
+
+def hub_down_past_deadline(browser):
+    """The app keeps a cached view while the hub is away: reads stand, history can't be vouched for, so the
+    charts go and the hub-down note stays up beside what's left (lead ruling, ux §3.14)."""
+    out = []
+    for name, query, vp in (("overview-1920", "?fx=hub_unreachable&as=admin", WALL),
+                            ("detail-1920", "a/arctic-hp1/?fx=hub_unreachable&as=admin", WALL),
+                            ("detail-390", "a/arctic-hp1/?fx=hub_unreachable&as=admin&tab=history", PHONE)):
+        c = Check(browser, f"hub down past the deadline ({name})", vp, query)
+        _shorten(c)
+        c.page.wait_for_timeout(SHORT + POLL_MS)
+        d = c.data()
+        c.expect(d["svgs"] == 0 and d["points"] == 0, f"history still drawn: {d}")
+        c.expect(c.page.locator(".ha-hubdown").count() == 1, "no hub-down note")
+        if name.startswith("overview"):
+            msgs = c.page.locator(".ha-spark-msg").all_inner_texts()
+            c.expect(msgs and all(m == "24 h trend · Couldn't load just now" for m in msgs), f"sparkline text: {msgs}")
+            hs = c.page.evaluate("() => Array.from(document.querySelectorAll('.ha-card')).map(c => c.getBoundingClientRect().height)")
+            rows = {}
+            for el in c.page.evaluate("() => Array.from(document.querySelectorAll('.ha-card')).map(c => [Math.round(c.getBoundingClientRect().top), c.getBoundingClientRect().height])"):
+                rows.setdefault(el[0], set()).add(round(el[1]))
+            c.expect(all(len(v) == 1 for v in rows.values()), f"card heights differ within a row: {rows} ({hs})")
+        c.page.screenshot(path=f"/out/hubdown-past30-{name}.png", full_page=False)
+        out.append(c.close())
+    return out
 
 
 def main():
@@ -258,6 +337,8 @@ def main():
         results += admin_pages_sign_out(browser)
         results += budget(browser)
         results += [round_robin_revoke(browser), null_is_never_a_pass(browser)]
+        results += [stalled_poll(browser), sustained_503(browser)]
+        results += hub_down_past_deadline(browser)
         browser.close()
     for r in results:
         print(("PASS " if r["ok"] else "FAIL ") + r["check"] + ("" if r["ok"] else " :: " + json.dumps(r["failures"])))

@@ -227,7 +227,8 @@ def rev(request):
     An access check never spends the data budget: history access comes from the view's own per-appliance flag
     (one view call answers every key; :func:`hubdata.history_access`). Only the interim SDK 0.66 path, which
     has no flag, probes, and it probes in the order the page asks (oldest-verified first), stopping when the
-    budget is spent. Anything not checked is ``None``, which the page never counts as a pass.
+    budget is spent. Anything not checked is ``None``, which the page never counts as a pass. While the hub is
+    unreachable (a cached view), reads are answered from the cache but history is ``None``: the charts expire.
     """
     role = _role(request)
     hub, view = _view(request, role)
@@ -245,6 +246,9 @@ def rev(request):
         a = present.find(view, key)
         if a is None:
             entry.update(read=False, history=False)
+            continue
+        if view.get("unreachable"):
+            entry["history"] = None  # a cached view can't vouch for history: it expires at the page's deadline
             continue
         flag = hubdata.history_access(a)
         if flag is None and probing:

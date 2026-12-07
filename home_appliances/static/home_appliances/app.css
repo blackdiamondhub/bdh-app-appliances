@@ -218,6 +218,7 @@ body.ha-body.theme-night .ha-override .ha-primary { background: var(--accent2); 
 .ha-chart .bt.dk { fill: #dbe4f0; }
 .ha-chart .bt.gp { fill: var(--muted); }
 .ha-chart .bt.bu { fill: var(--muted); }
+.ha-chart .bt.be { fill: var(--text); font-weight: 700; }
 .ha-chart .bt.cur { font-weight: 700; }
 /* An empty chart is one row: "Efficiency · No data in the last 24 hours" (ux finding 6). */
 .ha-chart-empty .ha-readout, .ha-chart-empty .ha-svg { display: none; }
