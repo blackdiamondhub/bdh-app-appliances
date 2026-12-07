@@ -1,0 +1,13 @@
+<table class="ha-changes">
+  <thead><tr><th scope="col">When</th><th scope="col">What</th><th scope="col">Who</th><th scope="col">Result</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td data-l="When">{{ r.when }}</td>
+    <td data-l="What">{{ r.what }}{% if r.forced %} <span class="ha-muted ha-small">(sent anyway)</span>{% endif %}</td>
+    <td data-l="Who">{{ r.who|default:"—" }}</td>
+    <td data-l="Result" class="ha-r">{% if r.result %}<span class="ha-mini ha-tone-{{ r.result.tone }}"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-{{ r.result.icon }}"/></svg>{{ r.result.words }}</span>{% if r.result.detail %}<div class="ha-muted ha-small">{{ r.result.detail }}</div>{% endif %}{% else %}<span class="ha-muted">—</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>

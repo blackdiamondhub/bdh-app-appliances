@@ -1,0 +1,44 @@
+{% extends "base.html" %}{% load static %}
+{% block title %}Appliances{% endblock %}
+{% block navbar_title %}Appliances{% endblock %}
+{% block body_class %}ha-body{% if night %} theme-night{% endif %}{% endblock %}
+{% block extra_head %}{% include "home_appliances/_head.html" %}{% endblock %}
+{% block content %}
+{% include "home_appliances/_icons.html" %}
+<main class="ha-app" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}">
+  <h1 class="visually-hidden">Appliances</h1>
+  {% if down or unreachable %}
+  <div class="ha-note ha-note-warn" role="status"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg><span class="ha-grow">Can't reach the hub right now. Trying again.</span></div>
+  {% endif %}
+  {% if ov %}
+  {% if ov.summary %}
+  <section class="ha-summary" aria-live="polite">
+    {% include "home_appliances/_pill.html" with p=ov.summary.pill big=1 %}
+    <div class="ha-grow"><div class="ha-big">{{ ov.summary.big }}</div><div class="ha-sub">{{ ov.summary.sub }}</div></div>
+  </section>
+  {% endif %}
+  {% for f in ov.found %}
+  <div class="ha-note"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-info"/></svg><span class="ha-grow">{{ f.text }}</span>{% include "home_appliances/_nav.html" with l=f.link %}</div>
+  {% endfor %}
+  {% if ov.hub_incidents %}
+  <section class="ha-panel ha-hubinc" aria-label="Hub">
+    <h3>Hub</h3>
+    {% for i in ov.hub_incidents %}{% include "home_appliances/_incident.html" with key="hub" %}{% endfor %}
+  </section>
+  {% endif %}
+  {% if ov.empty %}
+  <section class="ha-empty">
+    {% if is_admin %}<p class="ha-empty-big">No appliances yet.</p><p>{% include "home_appliances/_nav.html" with l=ov.empty_link %}</p>
+    {% else %}<p class="ha-empty-big">No appliances are shared with guests.</p>{% endif %}
+  </section>
+  {% else %}
+  <section class="ha-grid" aria-label="Appliances">
+    {% for c in ov.cards %}{% include "home_appliances/_card.html" %}{% endfor %}
+  </section>
+  {% endif %}
+  {% endif %}
+  {% include "home_appliances/_sheet.html" %}
+  <form hidden>{% csrf_token %}</form>
+</main>
+<script src="{% static 'home_appliances/app.js' %}" defer></script>
+{% endblock %}

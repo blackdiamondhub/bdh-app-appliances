@@ -1,0 +1,713 @@
+"""View-models for the pages: words, numbers in the hub's units, sorting, per-type facts.
+
+Everything a template shows comes through here, so the rules (no sensor keys,
+"—" for unknown, hub units, hub time, the hub's verdict words) live in one
+place and the tests can check them over every fixture.
+"""
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from bdh_sdk import units as hub_units
+
+from . import labels
+
+ADMIN, GUEST = "admin", "guest"
+DASH = "—"
+#: ``result_text`` icon names to the page's icon sprite.
+RESULT_ICONS = {"check": "ok", "clock": "clock", "info": "info", "x": "xcircle", "spinner": "clock"}
+
+
+# -- time and numbers ----------------------------------------------------------------------------------
+
+def tzinfo(view):
+    try:
+        return ZoneInfo(view.get("tz") or "UTC")
+    except Exception:  # noqa: BLE001 - an unknown zone name reads as UTC, never an error page
+        return ZoneInfo("UTC")
+
+
+def clock(dt, tz):
+    """"9:05 AM" in hub time."""
+    if dt is None:
+        return DASH
+    local = dt.astimezone(tz)
+    return f"{local.hour % 12 or 12}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}"
+
+
+def when(dt, now, tz):
+    """"2:05 PM" today, "Yesterday, 2:05 PM", else "Mon, Dec 1, 9:00 AM" (as the hub's Changes say it)."""
+    if dt is None:
+        return DASH
+    local, today = dt.astimezone(tz), now.astimezone(tz).date()
+    days = (today - local.date()).days
+    if days == 0:
+        return clock(dt, tz)
+    if days == 1:
+        return f"Yesterday, {clock(dt, tz)}"
+    return f"{local:%a}, {local:%b} {local.day}, {clock(dt, tz)}"
+
+
+def date_words(dt, tz):
+    local = dt.astimezone(tz)
+    return f"{local:%b} {local.day}"
+
+
+def is_night(now, tz):
+    """The night theme runs 18:00-06:00 hub time (ux §8.1)."""
+    hour = now.astimezone(tz).hour
+    return hour >= 18 or hour < 6
+
+
+def _num(value, places=0):
+    if places == 0:
+        return f"{round(value):,}".replace("-", "−")
+    return f"{value:,.{places}f}".replace("-", "−")
+
+
+def value_parts(contract, sensor, value, u, tz=None):
+    """``(value text, unit text)`` for one reading, in the hub's units: ``("55", "°C")``.
+
+    Unknown is ``("—", "")``. A string or bool reading is words, never a key.
+    """
+    if value is None or value == "":
+        return DASH, ""
+    kind = labels.SENSOR_KIND.get(sensor)
+    if isinstance(value, bool):
+        if sensor == "food_low":
+            return ("Low" if value else "OK"), ""
+        return ("On" if value else "Off"), ""
+    if isinstance(value, (list, tuple)):
+        return (", ".join(labels.words(v) for v in value) if value else "Clear"), ""
+    if isinstance(value, str):
+        if sensor in ("mode", "mode_setting"):
+            return labels.MODE_WORDS.get(value, labels.words(value)), ""
+        if sensor == "operation":
+            return labels.OPERATION_WORDS.get(value, labels.words(value)), ""
+        if sensor == "working_mode":
+            return labels.WORKING_MODE_WORDS.get(value, labels.words(value)), ""
+        return labels.words(value), ""
+    if kind == "temp":
+        return _num(u.t(value)), u.temp_unit
+    if kind == "delta":
+        return _num(value * 1.8 if u.imperial else value), ("°F" if u.imperial else "K")
+    if kind == "pct":
+        return _num(value), "%"
+    if kind == "power":
+        if abs(value) >= 1000:
+            return _num(value / 1000.0, 1), " kW"
+        return _num(value), " W"
+    if kind == "cop":
+        return _num(value, 1), ""
+    if kind == "time":
+        from datetime import timezone as dt_tz
+
+        return clock(datetime.fromtimestamp(value, dt_tz.utc), tz or ZoneInfo("UTC")), ""
+    if kind == "portions":
+        n = round(value)
+        return str(n), (" portion" if n == 1 else " portions")
+    if isinstance(kind, str) and kind.startswith(" "):
+        return _num(value), kind
+    return _num(value, 1 if abs(value) < 10 and value != int(value) else 0), ""
+
+
+def value_text(contract, sensor, value, u, tz=None):
+    v, unit = value_parts(contract, sensor, value, u, tz)
+    return v if v == DASH else f"{v}{unit}"
+
+
+def _val(a, sensor):
+    return ((a.get("values") or {}).get(sensor) or {}).get("value")
+
+
+def _base_type(a):
+    t = a.get("type") or ""
+    return t if t in labels.TYPES else (a.get("extends") or t)
+
+
+# -- verdicts ------------------------------------------------------------------------------------------
+
+def shown_verdict(a):
+    """The pill's state: the hub verdict, or the connector state that replaces it."""
+    if a.get("removing"):
+        return "removing"
+    state = (a.get("connector") or {}).get("state")
+    if state == "none":
+        return "no_connector"
+    if state in ("not_set_up", "mapping_error"):
+        return "not_set_up"
+    return a.get("verdict") or "unknown"
+
+
+def pill(verdict):
+    return {"cls": {"no_connector": "unplug", "not_set_up": "unplug", "removing": "unplug"}.get(verdict, verdict),
+            "word": labels.VERDICT_WORDS[verdict], "icon": labels.VERDICT_ICON[verdict],
+            "pulse": verdict == "critical"}
+
+
+def last_reading(a):
+    times = [v["at"] for v in (a.get("values") or {}).values() if v.get("at")]
+    return max(times) if times else None
+
+
+def maintenance_due(a):
+    return any(i.get("severity") == "maintenance" and i.get("state", "open") == "open"
+               for i in a.get("incidents") or ())
+
+
+def needs_look(a):
+    return shown_verdict(a) != "good"
+
+
+# -- per-type facts ------------------------------------------------------------------------------------
+
+def _fact(label, text, strong=True, warn=False):
+    return {"label": label, "value": text, "strong": strong, "warn": warn}
+
+
+def big_reading(a, u, tz):
+    """``(big value, small words)`` for the card and Now."""
+    t = _base_type(a)
+    if t == "water_heater/1":
+        pct = _val(a, "hot_water_pct")
+        if pct is None:
+            return DASH, "hot water"
+        return f"About {int(5 * round(pct / 5.0))}%", "hot water"
+    if t == "heat_pump/1":
+        op = _val(a, "operation")
+        word = labels.OPERATION_WORDS.get(op, labels.words(op)) if op else DASH
+        out = _val(a, "outlet_temp")
+        if out is None:
+            out = _val(a, "supply_temp")
+        return word, f"water out {value_text(t, 'outlet_temp', out, u)}" if out is not None else ""
+    if t == "lights/1":
+        on = _val(a, "on")
+        if on is None:
+            return DASH, ""
+        bright = _val(a, "brightness_pct")
+        small = f"{round(bright)}%" if on and bright is not None else ""
+        pattern = _val(a, "pattern")
+        if on and pattern:
+            small = f"{small} · pattern “{pattern}”" if small else f"pattern “{pattern}”"
+        return ("On" if on else "Off"), small
+    if t == "pet_feeder/1":
+        fed = _val(a, "last_fed_at")
+        if fed is None:
+            return DASH, "not fed yet"
+        portions = _val(a, "last_fed_portions")
+        small = "last fed"
+        if portions is not None:
+            n = round(portions)
+            small += f" · {n} portion" + ("" if n == 1 else "s")
+        return value_text(t, "last_fed_at", fed, u, tz), small
+    return DASH, ""
+
+
+def card_facts(a, u, tz):
+    t = _base_type(a)
+    if t == "water_heater/1":
+        mode = _val(a, "mode_setting") or _val(a, "mode")
+        return [_fact("", labels.MODE_WORDS.get(mode, labels.words(mode)) if mode else DASH),
+                _fact("Set to", value_text(t, "setpoint", _val(a, "setpoint"), u))]
+    if t == "heat_pump/1":
+        return [_fact("Outdoor", value_text(t, "outdoor_temp", _val(a, "outdoor_temp"), u)),
+                _fact("Power", value_text(t, "power_w", _val(a, "power_w"), u)),
+                _fact("Efficiency", value_text(t, "cop", _val(a, "cop"), u))]
+    if t == "pet_feeder/1":
+        out = []
+        if _val(a, "food_low"):
+            out.append(_fact("", "Food low", warn=True))
+        if _val(a, "feeding"):
+            out.append(_fact("", "Feeding now"))
+        return out
+    return []
+
+
+def now_facts(a, u, tz):
+    """The detail's Now facts grid (ux §2.2)."""
+    t = _base_type(a)
+    if t == "water_heater/1":
+        mode = _val(a, "mode_setting") or _val(a, "mode")
+        return [_fact("Mode", labels.MODE_WORDS.get(mode, labels.words(mode)) if mode else DASH),
+                _fact("Set to", value_text(t, "setpoint", _val(a, "setpoint"), u)),
+                _fact("Tank", value_text(t, "upper_tank_temp", _val(a, "upper_tank_temp"), u)),
+                _fact("Vacation", value_text(t, "vacation_on", _val(a, "vacation_on"), u))]
+    if t == "heat_pump/1":
+        rows = [("Water out", "outlet_temp"), ("Water in", "inlet_temp"), ("Tank", "tank_temp"),
+                ("Outdoor", "outdoor_temp"), ("Flow", "flow_lpm"), ("Power", "power_w"), ("Heat out", "heat_out_w"),
+                ("Efficiency", "cop")]
+        return [_fact(lbl, value_text(t, s, _val(a, s), u)) for lbl, s in rows]
+    if t == "lights/1":
+        return [_fact("Brightness", value_text(t, "brightness_pct", _val(a, "brightness_pct"), u))]
+    if t == "pet_feeder/1":
+        fed = _val(a, "last_fed_at")
+        out = [_fact("Last fed", value_text(t, "last_fed_at", fed, u, tz)),
+               _fact("Portions", value_text(t, "last_fed_portions", _val(a, "last_fed_portions"), u)),
+               _fact("Food", "Low" if _val(a, "food_low") else ("OK" if _val(a, "food_low") is False else DASH),
+                     warn=bool(_val(a, "food_low")))]
+        if _val(a, "feeding"):
+            out.append(_fact("", "Feeding now"))
+        return out
+    return []
+
+
+def readings(a, u, tz, now):
+    """Admin "All readings": every reported sensor in words, with its age."""
+    t = _base_type(a)
+    out = []
+    for sensor, v in sorted((a.get("values") or {}).items(), key=lambda kv: labels.label(t, kv[0])):
+        if sensor == "online":
+            continue
+        at = v.get("at")
+        age = DASH
+        if at is not None:
+            s = max(0, int((now - at).total_seconds()))
+            age = f"{s} s" if s < 90 else (f"{s // 60} min" if s < 5400 else f"{s // 3600} h")
+        val = v.get("label_value") or value_text(t, sensor, v.get("value"), u, tz)
+        out.append({"label": v.get("label") or labels.label(t, sensor), "value": val, "age": age})
+    return out
+
+
+# -- links ---------------------------------------------------------------------------------------------
+
+def nav(name, text, args=(), fragment=None):
+    """A link to a hub page through the shell (``data-bdh-nav``; plan §3.3 item 10)."""
+    import json
+
+    return {"nav": name, "args": list(args), "args_json": json.dumps(list(args)), "text": text,
+            "fragment": fragment}
+
+
+def connectors_link(a, text):
+    return nav("hub_settings_connectors", text, fragment=f"appliance-{a['key']}")
+
+
+# -- the card ------------------------------------------------------------------------------------------
+
+def card(a, view, u, tz, role):
+    t = _base_type(a)
+    meta = labels.TYPES.get(t, {"glyph": "heatpump", "noun": "appliance", "title": "Appliance"})
+    verdict = shown_verdict(a)
+    last = last_reading(a)
+    big_v, big_u = big_reading(a, u, tz)
+    out = {
+        "key": a["key"], "name": a.get("name") or meta["title"], "type": t, "glyph": meta["glyph"],
+        "verdict": verdict, "pill": pill(verdict), "big_v": big_v, "big_u": big_u,
+        "facts": card_facts(a, u, tz), "stale": False, "headline": "", "lines": [], "action": None, "vendor_line": None,
+        "spark": None, "as_of": f"As of {clock(last, tz)}" if last else "", "show_values": True,
+    }
+    if role == GUEST:
+        out["headline"] = a.get("guest_headline") or labels.GUEST_HEADLINES.get(verdict, "")
+    else:
+        out["headline"] = a.get("headline") or ""
+    conn = a.get("connector") or {}
+    if verdict == "removing":
+        out.update(headline="Being removed. The hub keeps trying.", show_values=False, as_of="")
+    elif verdict == "no_connector":
+        out.update(headline="", show_values=False, as_of="")
+        if conn.get("since"):
+            out["headline"] = f"No connector since {date_words(conn['since'], tz)}."
+        if role == ADMIN:
+            out["lines"].append({"link": connectors_link(a, "Connect it in Settings → Connectors ›")})
+    elif verdict == "not_set_up":
+        out.update(show_values=bool(a.get("values")))
+        if role == ADMIN:
+            out["headline"] = conn.get("mapping_error") or a.get("headline") or "Its connector isn't set up yet."
+            out["lines"].append({"link": connectors_link(a, "Finish it in Settings → Connectors ›")})
+    elif verdict == "unknown":
+        out["stale"] = True
+        out["headline"] = f"Not updating · Last reading {clock(last, tz)}" if last else "Waiting for its first reading."
+        out["as_of"] = f"Last reading {clock(last, tz)}" if last else ""
+        if role == ADMIN and conn.get("state") == "stopped":
+            out["lines"].append({"text": f"The {conn.get('title') or 'its'} connector isn't running.",
+                                 "link": nav("hub_settings_apps", "Settings → Apps ›")})
+    if out["show_values"] and not a.get("values"):
+        out.update(big_v=DASH, big_u="", facts=[], headline=out["headline"] or "Waiting for its first reading.")
+    if role == ADMIN and verdict == "good" and maintenance_due(a) and not out["headline"]:
+        out["headline"] = "Maintenance due."
+    # One action on the card: lights' Turn on/off (ux §2.2), only when the viewer may use it.
+    if t == "lights/1" and verdict == "good":
+        power = (a.get("controls") or {}).get("power")
+        if power is not None and a.get("control_state", "ok") == "ok":
+            on = bool(_val(a, "on"))
+            out["action"] = {"control": "power", "value": not on, "text": "Turn off" if on else "Turn on"}
+    vendor = a.get("vendor")
+    if t == "lights/1" and vendor and out["show_values"]:
+        out["vendor_line"] = {"text": "Patterns and colours are in", "link": nav(vendor.get("nav", "hub_app"),
+                                                                                 f"{vendor['title']} ›",
+                                                                                 vendor.get("args", ()))}
+    if t in ("heat_pump/1", "water_heater/1") and out["show_values"] and not out["stale"]:
+        sensor = "hot_water_pct" if t == "water_heater/1" else ("outlet_temp" if _val(a, "outlet_temp") is not None
+                                                               else "supply_temp")
+        if _val(a, sensor) is not None:
+            out["spark"] = sensor
+    return out
+
+
+def _rank(c):
+    return (labels.VERDICT_RANK.get(c["verdict"], 9), c["name"].lower())
+
+
+def open_hub_incidents(view, role):
+    """Hub-level incidents an admin hasn't acknowledged yet. Guests never see hub incidents."""
+    if role != ADMIN or not view:
+        return []
+    out = [i for i in view.get("hub_incidents") or () if not i.get("acknowledged_at")]
+    return sorted(out, key=lambda i: labels.VERDICT_RANK.get(_hub_verdict(i), 9))
+
+
+def _hub_verdict(i):
+    sev = i.get("severity", "check")
+    return sev if sev in ("critical", "problem", "check") else "check"
+
+
+def _says(c, role):
+    """"Name: what's wrong." for one card: the admin headline when fresh, else the verdict word."""
+    detail = c["headline"] if role == ADMIN and not c["stale"] else ""
+    if detail:
+        line = f"{c['name']}: {detail[:1].lower()}{detail[1:]}"
+        return line if line.endswith(".") else line + "."
+    return f"{c['name']}: {labels.VERDICT_LOWER.get(c['verdict'], 'needs a look')}."
+
+
+def summary(cards, role, hub=()):
+    """The banner (ux §0 rule 1): worst first, calm only when everything is calm.
+
+    Names up to two appliances and counts the rest, so the line never names fewer
+    appliances than the count says without saying so. An open hub incident (admin only)
+    means it never says "Everything is working normally".
+    """
+    bad = [c for c in cards if c["verdict"] != "good"]
+    if not cards and not hub:
+        return None
+    if not bad and hub:
+        h = hub[0]
+        title = (h.get("title") or h.get("headline") or "The hub reported a problem").rstrip(".")
+        more = f" And {len(hub) - 1} more." if len(hub) > 1 else ""
+        tail = (" All appliances are working normally." if len(cards) > 1 else
+                " The appliance is working normally." if cards else "")
+        return {"pill": pill(_hub_verdict(h)), "big": "The hub needs a look", "sub": f"{title}.{more}{tail}"}
+    if not bad:
+        maint = [c for c in cards if c.get("maint")]
+        sub = f"{maint[0]['name']}: maintenance due." if maint and role == ADMIN else (
+            "All appliances are working normally." if len(cards) > 1 else "It's working normally.")
+        return {"pill": pill("good"), "big": "Everything is working normally", "sub": sub}
+    worst = bad[0]
+    n = len(bad)
+    big = f"{n} appliance needs a look" if n == 1 else f"{n} appliances need a look"
+    line = " ".join(_says(c, role) for c in bad[:2])
+    if n > 2:
+        line += f" And {n - 2} more."
+    if hub:
+        line += " The hub needs a look too."
+    elif len(cards) > n:
+        line += " Everything else is working normally."
+    return {"pill": pill(worst["verdict"]), "big": big, "sub": line}
+
+
+def hub_incident_rows(view, tz, now):
+    out = []
+    for i in view.get("hub_incidents") or ():
+        out.append(incident_row(i, tz, now))
+    return out
+
+
+def overview(view, role):
+    tz, u, now = tzinfo(view), hub_units.units(view.get("units")), view["now"]
+    cards = []
+    for a in view.get("appliances") or ():
+        c = card(a, view, u, tz, role)
+        c["maint"] = maintenance_due(a)
+        cards.append(c)
+    cards.sort(key=_rank)
+    found = []
+    if role == ADMIN:
+        for f in view.get("found") or ():
+            n = f.get("count", 1)
+            found.append({"text": f"{f['connector']} found {n} more appliance{'' if n == 1 else 's'}.",
+                          "link": nav("hub_settings_connectors", f"Review {'it' if n == 1 else 'them'} in Settings → Connectors ›")})
+    return {
+        "role": role, "cards": cards, "summary": summary(cards, role, open_hub_incidents(view, role)),
+        "found": found,
+        "hub_incidents": hub_incident_rows(view, tz, now) if role == ADMIN else [],
+        "empty": not cards, "unreachable": bool(view.get("unreachable")),
+        "empty_link": nav("hub_settings_connectors", "Add one in Settings → Connectors ›") if role == ADMIN else None,
+    }
+
+
+# -- incidents -----------------------------------------------------------------------------------------
+
+def incident_row(i, tz, now):
+    sev = i.get("severity", "check")
+    row = {
+        "id": i.get("id"), "severity": sev, "word": labels.SEVERITY_WORDS.get(sev, "Worth a look"),
+        "icon": "maint" if sev == "maintenance" else labels.VERDICT_ICON.get(sev, "check"),
+        "title": i.get("title") or i.get("headline") or "", "headline": i.get("headline") or "",
+        "text": i.get("text") or "", "steps": list(i.get("steps") or ()), "due": i.get("due_text") or "",
+        "guide": i.get("guide"), "ackable": bool(i.get("ackable", True)) and not i.get("acknowledged_at"),
+        "acked": "", "hidden": [],
+    }
+    if i.get("acknowledged_at"):
+        by = f" by {i['acknowledged_by']}" if i.get("acknowledged_by") else ""
+        row["acked"] = f"Acknowledged {when(i['acknowledged_at'], now, tz)}{by}"
+    for h in i.get("hidden") or ():
+        row["hidden"].append(h)
+    if i.get("hidden_text"):
+        at = f" · {when(i['hidden_at'], now, tz)}" if i.get("hidden_at") else ""
+        row["hidden_line"] = f"{i['hidden_text']}{at}"
+    guide = i.get("guide")
+    if guide:
+        row["guide"] = {"title": guide.get("title") or row["title"], "qr": _qr_svg(guide.get("url")),
+                        "manual": nav("appliances_manual", "Manual pages ›", guide.get("args", ()))
+                        if guide.get("manual", True) else None}
+    return row
+
+
+def _qr_svg(url):
+    """An inline QR code for the phone (wall only). ``None`` without ``segno`` or a URL."""
+    if not url:
+        return None
+    try:
+        import io
+
+        import segno
+    except ImportError:
+        return None
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="svg", scale=5, border=2, dark="#0d1420", light="#ffffff",
+                                    xmldecl=False, svgns=True, title="QR code for this how-to", nl=False)
+    return buf.getvalue().decode()
+
+
+# -- controls ------------------------------------------------------------------------------------------
+
+def _note(state, a, noun):
+    spec = labels.CONTROL_NOTES.get(state)
+    if spec is None:
+        return None
+    title = (a.get("connector") or {}).get("title") or "its"
+    out = {"text": spec["text"].format(noun=noun, connector=title)}
+    if spec.get("link"):
+        out["link"] = (connectors_link(a, spec["link"]) if spec["nav"] == "hub_settings_connectors"
+                       else nav(spec["nav"], spec["link"]))
+    return out
+
+
+def controls(a, view, u, tz, role, unreachable=False):
+    """The Controls section (M3 behaviour and words), or None. Admin: disabled with the note when it
+    can't be used. Guest: only guest-shared controls, and none at all when they can't be used."""
+    t = _base_type(a)
+    if t not in ("water_heater/1", "lights/1"):
+        return None
+    if shown_verdict(a) in ("no_connector", "removing", "not_set_up"):
+        return None
+    meta = labels.TYPES[t]
+    ctls = a.get("controls") or {}
+    state = a.get("control_state", "ok")
+    if shown_verdict(a) == "unknown" and state == "ok":
+        state = "stale"
+    if unreachable:
+        state = "hub_unreachable"
+    enabled = state == "ok"
+    if role == GUEST:
+        if not enabled:
+            return None
+        ctls = {n: c for n, c in ctls.items() if c.get("guest")}
+        if not ctls or t in ("water_heater/1",):
+            return None
+    elif not ctls:
+        return None
+    out = {"enabled": enabled, "note": None if enabled else _note(state, a, meta["noun"]), "rows": [],
+           "override": None, "stay": a.get("stay") if enabled and role == ADMIN else "",
+           "force_text": a.get("force_text", "") if role == ADMIN else "", "key": a["key"]}
+    now = view["now"]
+    if t == "water_heater/1":
+        mode = _val(a, "mode_setting") or _val(a, "mode")
+        if "mode" in ctls:
+            c = ctls["mode"]
+            out["rows"].append({
+                "name": "mode", "kind": "segment", "label": "Mode",
+                "options": [{"value": v, "label": labels.MODE_WORDS[v], "line": labels.MODE_LINES[v],
+                             "reported": v == mode} for v in labels.MODE_ORDER],
+                "budget": c.get("budget", "") if enabled else "",
+                "soft": bool(enabled and c.get("soft") and not c.get("cap") and role == ADMIN),
+                "cap": f"Limit reached · try at {clock(c['next_allowed_at'], tz)}" if enabled and c.get("cap") and c.get("next_allowed_at") else "",
+            })
+        if "setpoint" in ctls:
+            c = ctls["setpoint"]
+            sp = _val(a, "setpoint")
+            grid = c.get("grid") or {"lo": 43.5, "hi": 60, "step": 0.5}
+            out["rows"].append({
+                "name": "setpoint", "kind": "stepper", "label": "Temperature",
+                "value": sp, "text": value_text(t, "setpoint", sp, u), "lo": grid["lo"], "hi": grid["hi"],
+                "step": grid["step"], "imperial": u.imperial, "unit": u.temp_unit,
+                "scald": f"Scald risk above {u.temp_text(49)}", "scald_c": 49,
+                "budget": c.get("budget", "") if enabled else "",
+                "soft": bool(enabled and c.get("soft") and not c.get("cap") and role == ADMIN),
+                "cap": f"Limit reached · try at {clock(c['next_allowed_at'], tz)}" if enabled and c.get("cap") and c.get("next_allowed_at") else "",
+            })
+        if "vacation" in ctls:
+            out["rows"].append({"name": "vacation", "kind": "switch", "label": "Vacation",
+                                "on": bool(_val(a, "vacation_on")), "budget": "", "cap": ""})
+        o = a.get("override")
+        if o and enabled and role == ADMIN:
+            was, now_is = labels.MODE_WORDS.get(o["intent"], labels.words(o["intent"])), labels.MODE_WORDS.get(
+                o["reported"], labels.words(o["reported"]))
+            if o.get("control") == "setpoint":
+                was, now_is = value_text(t, "setpoint", o["intent"], u), value_text(t, "setpoint", o["reported"], u)
+            out["override"] = {
+                "id": o["id"], "control": o["control"], "value": o["intent"],
+                "text": f"Changed at the {meta['noun']} to {now_is} at {clock(o['since'], tz)}. "
+                        f"It was set to {was} from the hub.",
+                "set_back": f"Set back to {was}", "keep": f"Keep {now_is}",
+            }
+    elif t == "lights/1":
+        on = bool(_val(a, "on"))
+        bright = _val(a, "brightness_pct")
+        if "power" in ctls:
+            out["rows"].append({"name": "power", "kind": "power", "label": "Power", "on": on,
+                                "text": "Turn off" if on else "Turn on", "value": not on})
+        if "brightness_pct" in ctls:
+            chips = [{"value": v, "label": f"{v}%", "sel": bright is not None and round(bright) == v}
+                     for v in (10, 25, 50, 75, 100)]
+            between = bright is not None and not any(c["sel"] for c in chips)
+            out["rows"].append({"name": "brightness_pct", "kind": "chips", "label": "Brightness", "chips": chips,
+                                "between": f"At {round(bright)}%" if between else ""})
+    if not out["rows"]:
+        return None
+    return out
+
+
+# -- the detail page ------------------------------------------------------------------------------------
+
+def about(a, view, tz, role):
+    if role != ADMIN:
+        return None
+    t = _base_type(a)
+    ident = []
+    for f in a.get("identity") or ():
+        ident.append(f["value"])
+    conn = a.get("connector") or {}
+    out = {"identity": " · ".join(v for v in ident if v), "has_identity": bool(a.get("identity")), "lines": []}
+    if conn.get("state") in ("bound", "stopped", "not_set_up", "mapping_error"):
+        via = labels.SOURCE_WORDS.get(a.get("source") or "", "")
+        text = f"Connected to {conn.get('title') or 'its connector'}" + (f" · via {via}" if via else "")
+        out["lines"].append({"text": text, "link": connectors_link(a, "Mapping and control in Settings → Connectors ›")})
+    elif conn.get("state") == "none":
+        out["lines"].append({"text": "No connector.", "link": connectors_link(a, "Connect it in Settings → Connectors ›")})
+    if t in ("water_heater/1",) or a.get("sensitivity", "normal") != "normal":
+        out["lines"].append({"text": f"Not shown to guests: the {labels.TYPES.get(t, {}).get('title', 'appliance').lower()} is never shared."})
+    elif a.get("guest_shared"):
+        out["lines"].append({"text": "Shown to guests.", "link": connectors_link(a, "Change in Settings → Connectors ›")})
+    else:
+        out["lines"].append({"text": "Not shown to guests.", "link": connectors_link(a, "Change in Settings → Connectors ›")})
+    now = view["now"]
+    out["events"] = [{"when": when(e["at"], now, tz), "label": e.get("label") or "Event", "text": e.get("text") or ""}
+                     for e in a.get("recent_events") or ()]
+    out["undelivered"] = a.get("undelivered") or ""
+    return out
+
+
+def change_rows(a, view, tz, limit=None):
+    from bdh_sdk import appliances as ap
+
+    t = _base_type(a)
+    u = hub_units.units(view.get("units"))
+    now = view["now"]
+    out = []
+    for r in (a.get("changes") or ())[: limit or None]:
+        ctl = r.get("control", "")
+        lbl = {"mode": "Mode", "setpoint": "Temperature", "vacation": "Vacation", "power": "Power",
+               "brightness_pct": "Brightness", "feed": "Feed"}.get(ctl, "Setting")
+        v = r.get("value")
+        if ctl == "mode":
+            vt = labels.MODE_WORDS.get(v, labels.words(v))
+        elif ctl == "setpoint":
+            vt = value_text(t, "setpoint", v, u)
+        elif ctl == "brightness_pct":
+            vt = f"{v}%"
+        elif isinstance(v, bool):
+            vt = "On" if v else "Off"
+        else:
+            vt = labels.words(v)
+        result = None
+        if r.get("state"):
+            rt = ap.result_text(r["state"], r.get("reason"), device=labels.TYPES.get(t, {}).get("noun", ""))
+            result = {"icon": RESULT_ICONS.get(rt.icon, "info"), "words": rt.words, "tone": rt.tone, "detail": rt.detail}
+        out.append({"when": when(r["at"], now, tz), "what": f"{lbl} → {vt}", "who": r.get("who") or "",
+                    "forced": bool(r.get("forced")), "result": result})
+    return out
+
+
+def detail(a, view, role):
+    tz, u, now = tzinfo(view), hub_units.units(view.get("units")), view["now"]
+    c = card(a, view, u, tz, role)
+    t = c["type"]
+    unreachable = bool(view.get("unreachable"))
+    incidents = [incident_row(i, tz, now) for i in a.get("incidents") or ()] if role == ADMIN else []
+    from . import charts as charts_mod
+
+    out = {
+        "card": c, "role": role, "now_facts": now_facts(a, u, tz) if c["show_values"] and a.get("values") else [],
+        "incidents": incidents, "controls": controls(a, view, u, tz, role, unreachable),
+        "charts": charts_mod.chart_list(t) if c["show_values"] and a.get("values") else [],
+        "changes": change_rows(a, view, tz, 3) if role == ADMIN else [],
+        "has_more_changes": role == ADMIN and len(a.get("changes") or ()) > 3,
+        "about": about(a, view, tz, role) if role == ADMIN else None,
+        "readings": readings(a, u, tz, now) if role == ADMIN and c["show_values"] else [],
+        "unreachable": unreachable, "vendor": None,
+    }
+    vendor = a.get("vendor")
+    if vendor and t == "pet_feeder/1":
+        out["vendor"] = {"text": "Feeding, schedules and portions are in", "link": nav(
+            vendor.get("nav", "hub_app"), f"Open {vendor['title']} ›", vendor.get("args", ()))}
+    elif vendor and t == "lights/1":
+        out["vendor"] = {"text": "Patterns and colours are in", "link": nav(
+            vendor.get("nav", "hub_app"), f"{vendor['title']} ›", vendor.get("args", ()))}
+    return out
+
+
+def find(view, key):
+    for a in view.get("appliances") or ():
+        if a["key"] == key:
+            return a
+    return None
+
+
+def identity_fields(a):
+    out = []
+    for f in a.get("identity") or ():
+        src = {"device": "From the device", "connector": "From its connector", "admin": "Edited here",
+               "hub": "From the hub"}.get(f.get("source"), "From its connector")
+        out.append({"name": f["name"], "label": f.get("label") or labels.words(f["name"]), "value": f["value"],
+                    "source": src, "edited": bool(f.get("edited")), "masked": bool(f.get("masked"))})
+    return out
+
+
+# -- the tile (ux §6) ----------------------------------------------------------------------------------
+
+def tile_line(view, role):
+    """``(text, level)`` for the home tile, for this role. Never "All good" on stale data."""
+    if view is None or view.get("unreachable"):
+        return "Can't check right now", "warn"
+    cards = overview(view, role)["cards"]
+    hub = open_hub_incidents(view, role)
+    bad = [c for c in cards if c["verdict"] != "good"]
+    if len(bad) + len(hub) > 1:
+        return f"{len(bad) + len(hub)} need a look", "warn"
+    if hub:
+        return f"Hub: {labels.VERDICT_LOWER[_hub_verdict(hub[0])]}", "warn"
+    if not cards:
+        return ("No appliances yet", "info") if role == ADMIN else ("Nothing shared", "info")
+    if bad:
+        c = bad[0]
+        return f"{c['name']}: {labels.VERDICT_LOWER.get(c['verdict'], 'needs a look')}", "warn"
+    if role == ADMIN:
+        maint = [c for c in cards if c.get("maint")]
+        if maint:
+            return f"{maint[0]['name']}: maintenance due", "info"
+    return "All good", "info"
+
+
+def ranges():
+    return [("24h", "24 hours", timedelta(hours=24), 300), ("7d", "7 days", timedelta(days=7), 1800),
+            ("30d", "30 days", timedelta(days=30), 7200)]

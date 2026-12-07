@@ -1,0 +1,501 @@
+"""History charts as inline SVG (ux §4, UI rule 54). No JS library.
+
+The page asks for a chart at its own pixel width (``api/chart?w=``), so text
+is drawn at real size at every width: 16 px axis text, 17 px line labels on the
+wall, smaller on a phone. At most two lines, each labelled at its right end with
+its last value; the second is dashed. Gaps are a light band with "No data",
+never a bridged line. Modes, on/off and food low are a labelled band under the
+axis.
+"""
+import json
+import math
+from datetime import datetime, timedelta, timezone as dt_timezone
+from html import escape
+
+from bdh_sdk import units as hub_units
+
+from . import labels, present
+
+#: The curated charts per type (ux §4): id, title, lines [(sensor | [fallbacks], label)], band sensor.
+CHARTS = {
+    "heat_pump/1": [
+        {"id": "water", "title": "Water temperature", "lines": [(["outlet_temp", "supply_temp"], "Water out"),
+                                                               (["inlet_temp", "return_temp"], "Water in")]},
+        {"id": "outdoor", "title": "Outdoor", "lines": [(["outdoor_temp"], "Outdoor")]},
+        {"id": "power", "title": "Power and heat", "lines": [(["power_w"], "Power"), (["heat_out_w"], "Heat out")]},
+        {"id": "cop", "title": "Efficiency", "lines": [(["cop"], "Efficiency")]},
+    ],
+    "water_heater/1": [
+        {"id": "tank", "title": "Hot water", "lines": [(["hot_water_pct"], "Hot water"), (["upper_tank_temp"], "Tank")],
+         "band": "mode_setting"},
+    ],
+    "lights/1": [
+        {"id": "light", "title": "Brightness", "lines": [(["brightness_pct"], "Brightness")], "band": "on"},
+    ],
+    "pet_feeder/1": [
+        {"id": "feeds", "title": "Feeds", "kind": "feeds", "band": "food_low"},
+    ],
+}
+
+RANGES = {k: (title, span, step) for k, title, span, step in present.ranges()}
+COLOURS = ("l1", "l2")
+
+
+def chart_list(contract):
+    return [{"id": c["id"], "title": c["title"]} for c in CHARTS.get(contract, ())]
+
+
+def _spec(contract, chart_id):
+    for c in CHARTS.get(contract, ()):
+        if c["id"] == chart_id:
+            return c
+    raise KeyError(chart_id)
+
+
+# -- scales --------------------------------------------------------------------------------------------
+
+def _nice(lo, hi, n=4):
+    if hi - lo < 1e-9:
+        lo, hi = lo - 1, hi + 1
+    raw = (hi - lo) / n
+    mag = 10 ** math.floor(math.log10(raw))
+    step = next(s * mag for s in (1, 2, 2.5, 5, 10) if s * mag >= raw)
+    lo2 = math.floor(lo / step) * step
+    hi2 = math.ceil(hi / step) * step
+    ticks, v = [], lo2
+    while v <= hi2 + step * 0.01:
+        ticks.append(round(v, 6))
+        v += step
+    return lo2, hi2, ticks, step
+
+
+def _convert(sensor, values, u, scale_from=None):
+    """Values in the hub's units, and the unit text for labels.
+
+    ``scale_from`` picks W or kW from a wider set of values (all lines of one chart), so lines of
+    one kind never end up in different units.
+    """
+    kind = labels.SENSOR_KIND.get(sensor)
+    if kind == "temp":
+        return [None if v is None else (v * 9 / 5 + 32 if u.imperial else v) for v in values], u.temp_unit
+    if kind == "power":
+        big = max((abs(v) for v in (values if scale_from is None else scale_from) if v is not None), default=0) >= 1000
+        return ([None if v is None else (v / 1000.0 if big else v) for v in values], " kW" if big else " W")
+    if kind == "pct":
+        return values, "%"
+    return values, ""
+
+
+def _fmt(v, unit, step=None):
+    if v is None:
+        return present.DASH
+    if step is not None:  # an axis tick: as many decimals as the step needs ("0 kW", "2.5 kW", "0.5")
+        text = f"{v:.{0 if step >= 1 else (1 if step >= 0.1 else 2)}f}"
+    elif unit in (" kW",):
+        text = f"{v:.1f}"
+    elif unit == "":
+        text = f"{v:.1f}"
+    else:
+        text = f"{round(v)}"
+    return text.replace("-", "−") + unit
+
+
+def _tick_label(dt, range_key, tz):
+    local = dt.astimezone(tz)
+    if range_key == "24h":
+        return f"{local.hour % 12 or 12} {'AM' if local.hour < 12 else 'PM'}"
+    if range_key == "7d":
+        return f"{local:%a}"
+    return f"{local:%b} {local.day}"
+
+
+def _ticks(since, until, range_key, tz, max_ticks):
+    """Round local times across the range: every few hours, every day or every few days."""
+    span_h = {"24h": [2, 3, 4, 6, 8, 12], "7d": [24, 48], "30d": [24 * 3, 24 * 5, 24 * 7, 24 * 10]}[range_key]
+    hours = span_h[-1]
+    total_h = (until - since).total_seconds() / 3600
+    for h in span_h:
+        if total_h / h <= max_ticks:
+            hours = h
+            break
+    local = since.astimezone(tz)
+    out = []
+    if hours < 24:
+        t = local.replace(minute=0, second=0, microsecond=0)
+        while t <= until:
+            if t >= since and t.hour % hours == 0:
+                out.append(t)
+            t = (t.astimezone(dt_timezone.utc) + timedelta(hours=1)).astimezone(tz)
+        return out
+    days = hours // 24
+    d = local.date()
+    i = 0
+    while True:
+        t = datetime(d.year, d.month, d.day, tzinfo=tz)
+        if t > until:
+            return out
+        if t >= since:
+            if i % days == 0:
+                out.append(t)
+            i += 1
+        d = d + timedelta(days=1)
+
+
+def _readout_time(ts, range_key, tz):
+    dt = datetime.fromtimestamp(ts, dt_timezone.utc)
+    if range_key == "24h":
+        return present.clock(dt, tz)
+    local = dt.astimezone(tz)
+    return f"{local:%a} {local:%b} {local.day}, {present.clock(dt, tz)}"
+
+
+# -- drawing -------------------------------------------------------------------------------------------
+
+def _frame(width, height, phone):
+    axis_font = 14 if phone else 16
+    label_font = 15 if phone else 17
+    x0 = 50 if phone else 62
+    x1 = width - 8
+    top = 28 if phone else 34
+    return {"x0": x0, "x1": x1, "top": top, "axis_font": axis_font, "label_font": label_font}
+
+
+def _band_svg(segments, since, until, f, y, h, sensor, phone):
+    span = (until - since).total_seconds()
+    out = []
+    pw = f["x1"] - f["x0"]
+    for t0, t1, v in segments:
+        x = f["x0"] + (t0 - since.timestamp()) / span * pw
+        w = max(0.0, (t1 - t0) / span * pw)
+        if w < 0.5:
+            continue
+        if v is None:
+            out.append(f'<rect class="bgap" x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}"/>')
+            continue
+        colour = labels.BAND_COLOURS.get(v, "#7cc4ff") if not isinstance(v, bool) else None
+        dark = False
+        if isinstance(v, bool):
+            colour = "#f2c46d" if v else "#3a4a66"
+            dark = not v
+        if v == "off":
+            dark = True
+            colour = "#3a4a66"
+        out.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}" fill="{colour}"/>')
+        word = _band_word(sensor, v)
+        size = 13 if phone else 14
+        if word and w > len(word) * size * 0.58 + 10:
+            out.append(f'<text class="bt{" dk" if dark else ""}" x="{x + 6:.1f}" y="{y + h / 2 + size * 0.36:.1f}" '
+                       f'font-size="{size}">{escape(word)}</text>')
+    return "".join(out)
+
+
+def _band_word(sensor, v):
+    if sensor in ("mode_setting", "mode"):
+        return labels.MODE_WORDS.get(v, labels.words(v))
+    if sensor == "on":
+        return "On" if v else "Off"
+    if sensor == "food_low":
+        return "Food low" if v else ""
+    return labels.words(v)
+
+
+def _band_title(sensor):
+    return {"mode_setting": "Mode", "mode": "Mode", "on": "On and off", "food_low": "Food low"}.get(sensor, "")
+
+
+MAX_POINTS = 600  # about one sample per 2.7 px at 1600 wide; keeps the SVG and the readout list small
+
+
+def _bucket(raw, since_ts, span_s, n):
+    """At most ``n`` points: the mean of the samples in each time bucket (all-None stays None, so gaps survive)."""
+    if len(raw) <= n:
+        return [p[0] for p in raw], [p[1] for p in raw]
+    buckets = {}
+    for t, v in raw:
+        i = min(n - 1, max(0, int((t - since_ts) / span_s * n)))
+        buckets.setdefault(i, []).append((t, v))
+    ts, vs = [], []
+    for i in sorted(buckets):
+        rows = buckets[i]
+        nums = [v for _t, v in rows if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        ts.append(sum(t for t, _v in rows) / len(rows))
+        vs.append(sum(nums) / len(nums) if nums else None)
+    return ts, vs
+
+
+def _scales(series):
+    """One y scale per series; two series share one only when their units match."""
+    shared = len(series) == 2 and series[0]["unit"] == series[1]["unit"]
+    scales = []
+    for i, s in enumerate(series):
+        if i == 1 and shared:
+            scales.append(scales[0])
+            continue
+        present_vals = [v for v in s["v"] if v is not None]
+        lo_v = min(present_vals) if present_vals else 0
+        hi_v = max(present_vals) if present_vals else 1
+        if s["unit"] == "%":
+            lo_v, hi_v = 0, 100
+        if shared:
+            other = [v for v in series[1]["v"] if v is not None]
+            lo_v, hi_v = min([lo_v] + other), max([hi_v] + other)
+        pad = (hi_v - lo_v) * 0.1 or 1
+        if s["unit"] == "%":
+            pad = 0
+        lo_p, hi_p = lo_v - pad, hi_v + pad
+        # Padding never crosses zero: all-positive data (power, flow) never gets a negative axis.
+        if lo_v >= 0 > lo_p:
+            lo_p = 0
+        if hi_v <= 0 < hi_p and lo_v < 0:
+            hi_p = 0
+        scales.append(_nice(lo_p, hi_p, 4))
+    return scales
+
+
+def render(hub, a, view, chart_id, range_key, width, phone=False):
+    """``{"svg", "points", "title", "aria"}`` for one chart of appliance ``a`` (a ``view`` item)."""
+    contract = present._base_type(a)
+    spec = _spec(contract, chart_id)
+    title_r, span, step = RANGES[range_key]
+    tz, u = present.tzinfo(view), hub_units.units(view.get("units"))
+    until = view["now"]
+    since = until - span
+    width = max(280, min(int(width or 900), 1920))
+    band = spec.get("band")
+    band_h = 0 if not band else (26 if phone else 30)
+    plot_h = 180 if phone else (230 if contract == "heat_pump/1" else 270)
+    # Data first: the right margin is sized to the line labels (ux §4: labels at the line's end).
+    feeds, series = None, []
+    if spec.get("kind") == "feeds":
+        feeds = hub.feeds(a["key"], since, until)
+    else:
+        for sensors, lbl in spec["lines"]:
+            raw, chosen = [], sensors[0]
+            for s in sensors:
+                raw = hub.series(a["key"], s, since, until, step)
+                if raw:
+                    chosen = s
+                    break
+            ts, vs = _bucket(raw, since.timestamp(), span.total_seconds(), MAX_POINTS)
+            series.append({"label": lbl, "sensor": chosen, "t": ts, "raw": vs})
+        series = [s for s in series if s["t"]]
+        # Lines of one kind share one unit (85 W of power next to 6.9 kW of heat is one kW axis, not two).
+        joint = [v for s in series for v in s["raw"]]
+        for s in series:
+            same_kind = all(labels.SENSOR_KIND.get(o["sensor"]) == labels.SENSOR_KIND.get(s["sensor"]) for o in series)
+            s["v"], s["unit"] = _convert(s["sensor"], s["raw"], u, joint if same_kind else None)
+    scales = _scales(series) if series else []
+    f = _frame(width, plot_h, phone)
+    # A second line in another unit gets its own axis on the right (never drawn against the first's).
+    right_axis = len(scales) == 2 and scales[1] is not scales[0]
+    r_w = 0
+    if right_axis:
+        r_w = round(max(len(_fmt(tv, series[1]["unit"], scales[1][3])) for tv in scales[1][2]) * f["axis_font"] * 0.58 + 12)
+    for s in series:
+        last = next((v for v in reversed(s["v"]) if v is not None), None)
+        s["end"] = f"{s['label']} {_fmt(last, s['unit'])}" if last is not None else ""
+    longest = max((len(s["end"]) for s in series), default=0)
+    if longest:
+        reserve = longest * f["label_font"] * 0.56 + 14
+        if phone or reserve > width * 0.34:
+            s_lab_inside = True  # too narrow to reserve a right margin: a legend above the plot instead
+        else:
+            s_lab_inside = False
+            f["x1"] = width - reserve - r_w
+    else:
+        s_lab_inside = True
+    if s_lab_inside:
+        f["x1"] -= r_w
+    # Legend layout (narrow charts): entries left to right, wrapping to a new row; the plot moves down per row.
+    legend, lx, row = [], 8, 0
+    if s_lab_inside:
+        for s in series:
+            w_entry = 24 + len(s["end"]) * f["label_font"] * 0.56
+            if lx > 8 and lx + w_entry > width - 8:
+                lx, row = 8, row + 1
+            legend.append((lx, row))
+            lx += w_entry + 18
+        f["top"] += row * (f["label_font"] + 8)
+    y_top, y_bot = f["top"], f["top"] + plot_h
+    axis_y = y_bot + (20 if phone else 24)
+    band_y = axis_y + 10
+    height = (band_y + band_h + 6) if band else axis_y + 8
+    pw = f["x1"] - f["x0"]
+    tspan = span.total_seconds()
+
+    def X(ts):
+        return f["x0"] + (ts - since.timestamp()) / tspan * pw
+
+    parts, points = [], []
+    aria = f"{spec['title']}, last {title_r}"
+    if spec.get("kind") == "feeds":
+        if range_key == "24h":
+            bars = [(t, p if p is not None else 1, p is None) for t, p in feeds]
+            bar_w = max(6.0, min(18.0, pw / 48))
+        else:
+            per_day = {}
+            for t, p in feeds:
+                d = datetime.fromtimestamp(t, dt_timezone.utc).astimezone(tz).date()
+                n, unknown = per_day.get(d, (0, False))
+                per_day[d] = (n + (p or 1), unknown or p is None)
+            bars = []
+            for d, (n, unknown) in sorted(per_day.items()):
+                mid = datetime(d.year, d.month, d.day, 12, tzinfo=tz).timestamp()
+                bars.append((mid, n, unknown))
+            bar_w = max(4.0, min(36.0, pw / (tspan / 86400) * 0.6))
+        top = max([b[1] for b in bars] + [4])
+        lo, hi, ticks, tstep = _nice(0, top, 4)
+        ticks = [t for t in ticks if float(t).is_integer()]
+        for tv in ticks:
+            y = y_bot - (tv - lo) / (hi - lo) * plot_h
+            parts.append(f'<line class="gl" x1="{f["x0"]}" x2="{f["x1"]}" y1="{y:.1f}" y2="{y:.1f}"/>')
+            parts.append(f'<text class="ax" x="{f["x0"] - 8}" y="{y + 5:.1f}" text-anchor="end" '
+                         f'font-size="{f["axis_font"]}">{int(tv)}</text>')
+        for t, n, unknown in bars:
+            x = X(t)
+            if x < f["x0"] or x > f["x1"]:
+                continue
+            h = (n - lo) / (hi - lo) * plot_h
+            parts.append(f'<rect class="bar{" unk" if unknown else ""}" x="{x - bar_w / 2:.1f}" y="{y_bot - h:.1f}" '
+                         f'width="{bar_w:.1f}" height="{h:.1f}" rx="2"/>')
+            unit = "feeds" if unknown else ("portion" if n == 1 else "portions")
+            points.append({"x": round(x, 1), "t": f"{_readout_time(t, range_key, tz) if range_key == '24h' else _day_words(t, tz)} · {n} {unit}"})
+        if not bars:
+            parts.append(f'<text class="gapt" x="{f["x0"] + pw / 2:.1f}" y="{y_top + plot_h / 2:.1f}" '
+                         f'text-anchor="middle" font-size="{f["axis_font"]}">No feeds in this time</text>')
+        heading = "Portions per day" if range_key != "24h" else "Portions per feed"
+        parts.insert(0, f'<text class="ht" x="{f["x0"]}" y="{y_top - 12}" font-size="{f["axis_font"]}">{heading}</text>')
+        aria = f"Feeds, last {title_r}"
+    else:
+        if not series:
+            parts.append(f'<text class="gapt" x="{f["x0"] + pw / 2:.1f}" y="{y_top + plot_h / 2:.1f}" '
+                         f'text-anchor="middle" font-size="{f["axis_font"]}">No data in this time</text>')
+        else:
+            lo, hi, ticks, tstep = scales[0]
+            # Room for the widest tick label ("−15°C", "15.0 kW"), so the axis never clips it.
+            widest = max(len(_fmt(tv, series[0]["unit"], tstep)) for tv in ticks)
+            f["x0"] = max(f["x0"], round(widest * f["axis_font"] * 0.58 + 14))
+            pw = f["x1"] - f["x0"]
+            for tv in ticks:
+                y = y_bot - (tv - lo) / (hi - lo) * plot_h
+                parts.append(f'<line class="gl" x1="{f["x0"]}" x2="{f["x1"]}" y1="{y:.1f}" y2="{y:.1f}"/>')
+                parts.append(f'<text class="ax" x="{f["x0"] - 8}" y="{y + 5:.1f}" text-anchor="end" '
+                             f'font-size="{f["axis_font"]}">{escape(_fmt(tv, series[0]["unit"], tstep))}</text>')
+            if right_axis:
+                lo2, hi2, ticks2, step2 = scales[1]
+                parts.append(f'<line class="axl" x1="{f["x1"]}" x2="{f["x1"]}" y1="{y_top}" y2="{y_bot}"/>')
+                for tv in ticks2:
+                    y = y_bot - (tv - lo2) / (hi2 - lo2) * plot_h
+                    parts.append(f'<line class="tk" x1="{f["x1"]}" x2="{f["x1"] + 4}" y1="{y:.1f}" y2="{y:.1f}"/>')
+                    parts.append(f'<text class="ax2" x="{f["x1"] + 8}" y="{y + 5:.1f}" text-anchor="start" '
+                                 f'font-size="{f["axis_font"]}">{escape(_fmt(tv, series[1]["unit"], step2))}</text>')
+            # Gaps: where the first series has no value.
+            s0 = series[0]
+            gap_start = None
+            gaps = []
+            for i, (t, v) in enumerate(zip(s0["t"], s0["v"])):
+                if v is None and gap_start is None:
+                    gap_start = s0["t"][i - 1] if i else t
+                elif v is not None and gap_start is not None:
+                    gaps.append((gap_start, t))
+                    gap_start = None
+            if gap_start is not None:
+                gaps.append((gap_start, until.timestamp()))
+            for g0, g1 in gaps:
+                x0g, x1g = X(g0), X(g1)
+                parts.append(f'<rect class="gap" x="{x0g:.1f}" y="{y_top}" width="{x1g - x0g:.1f}" height="{plot_h}"/>')
+                if x1g - x0g > 60:
+                    parts.append(f'<text class="gapt" x="{(x0g + x1g) / 2:.1f}" y="{y_top + 22}" text-anchor="middle" '
+                                 f'font-size="{f["axis_font"] - 1}">No data</text>')
+            label_ys = []
+            for i, s in enumerate(series):
+                lo_s, hi_s = scales[i][0], scales[i][1]
+                d, pen = [], False
+                for t, v in zip(s["t"], s["v"]):
+                    if v is None:
+                        pen = False
+                        continue
+                    y = y_bot - (v - lo_s) / (hi_s - lo_s) * plot_h
+                    d.append(f"{'L' if pen else 'M'}{X(t):.1f} {y:.1f}")
+                    pen = True
+                parts.append(f'<path class="{COLOURS[i]}" d="{"".join(d)}"/>')
+                last = next(((t, v) for t, v in zip(reversed(s["t"]), reversed(s["v"])) if v is not None), None)
+                if last is not None and s_lab_inside:
+                    # Too narrow for labels at the line's end: a legend row above the plot, never over the data.
+                    gx, grow = legend[i]
+                    ly = y_top - 10 - (legend[-1][1] - grow) * (f["label_font"] + 8)
+                    parts.append(f'<line class="{COLOURS[i]}" x1="{gx:.1f}" x2="{gx + 18:.1f}" y1="{ly - 5}" y2="{ly - 5}"/>')
+                    parts.append(f'<text class="lab{i + 1}" x="{gx + 24:.1f}" y="{ly}" text-anchor="start" '
+                                 f'font-size="{f["label_font"]}">{escape(s["end"])}</text>')
+                elif last is not None:
+                    ly = y_bot - (last[1] - lo_s) / (hi_s - lo_s) * plot_h + 6
+                    ly = max(y_top + f["label_font"], min(ly, y_bot - 6))
+                    for other in label_ys:
+                        if abs(ly - other) < f["label_font"] + 4:
+                            ly = other + f["label_font"] + 6 if ly >= other else other - f["label_font"] - 6
+                    label_ys.append(ly)
+                    lx, anchor = f["x1"] + r_w + 8, "start"
+                    parts.append(f'<text class="lab{i + 1}" x="{lx:.1f}" y="{ly:.1f}" text-anchor="{anchor}" '
+                                 f'font-size="{f["label_font"]}">{escape(s["end"])}</text>')
+            # Crosshair readout points: one per step on the first series' clock.
+            for j, t in enumerate(s0["t"]):
+                bits = []
+                for s in series:
+                    v = s["v"][j] if j < len(s["v"]) else None
+                    bits.append(f"{s['label']} {_fmt(v, s['unit']) if v is not None else 'no data'}")
+                points.append({"x": round(X(t), 1), "t": f"{_readout_time(t, range_key, tz)} · " + " · ".join(bits)})
+            aria = f"{' and '.join(s['label'] for s in series)}, last {title_r}"
+    # The time axis.
+    max_ticks = max(3, int(pw / (70 if range_key == "24h" else 80)))
+    for tick in _ticks(since, until, range_key, tz, max_ticks):
+        x = X(tick.timestamp())
+        if x < f["x0"] + 10 or x > f["x1"] - 10:
+            continue
+        parts.append(f'<line class="tk" x1="{x:.1f}" x2="{x:.1f}" y1="{y_bot}" y2="{y_bot + 5}"/>')
+        parts.append(f'<text class="ax" x="{x:.1f}" y="{axis_y}" text-anchor="middle" '
+                     f'font-size="{f["axis_font"]}">{escape(_tick_label(tick, range_key, tz))}</text>')
+    parts.append(f'<line class="axl" x1="{f["x0"]}" x2="{f["x1"]}" y1="{y_bot}" y2="{y_bot}"/>')
+    if band:
+        segs = hub.segments(a["key"], band, since, until)
+        parts.append(_band_svg(segs, since, until, f, band_y, band_h, band, phone))
+        aria += f", with {_band_title(band).lower()} below"
+    parts.append(f'<line class="xh" x1="0" x2="0" y1="{y_top}" y2="{y_bot}" visibility="hidden"/>')
+    svg = (f'<svg class="ha-chart" xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+           f'viewBox="0 0 {width} {height}" role="img" aria-label="{escape(aria)}" '
+           f'data-x0="{f["x0"]}" data-x1="{f["x1"]}">' + "".join(parts) + "</svg>")
+    return {"svg": svg, "points": points, "title": spec["title"], "aria": aria,
+            "band_title": _band_title(band) if band else ""}
+
+
+def _day_words(ts, tz):
+    local = datetime.fromtimestamp(ts, dt_timezone.utc).astimezone(tz)
+    return f"{local:%a} {local:%b} {local.day}"
+
+
+def points_json(points):
+    return json.dumps(points, separators=(",", ":"))
+
+
+def sparkline(hub, a, view, sensor):
+    """A 24 h trend path for the card (wall only; no axis). ``None`` when there's nothing to draw."""
+    until = view["now"]
+    since = until - timedelta(hours=24)
+    pts = hub.series(a["key"], sensor, since, until, 900)
+    vals = [v for _, v in pts if v is not None]
+    if len(vals) < 2:
+        return None
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 1e-6:
+        lo, hi = lo - 1, hi + 1
+    w, h = 560.0, 40.0
+    d, pen = [], False
+    n = len(pts)
+    for i, (_, v) in enumerate(pts):
+        if v is None:
+            pen = False
+            continue
+        x = i / (n - 1) * w
+        y = 3 + h - (v - lo) / (hi - lo) * h
+        d.append(f"{'L' if pen else 'M'}{x:.1f} {y:.1f}")
+        pen = True
+    return "".join(d)

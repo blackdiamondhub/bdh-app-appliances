@@ -1,0 +1,225 @@
+{
+ "rev": 41,
+ "units": "metric",
+ "tz": "America/Vancouver",
+ "now": "2026-12-08T10:27:00",
+ "found": [],
+ "hub_incidents": [],
+ "appliances": [
+  {
+   "key": "rheem-wh",
+   "type": "water_heater/1",
+   "name": "Water heater",
+   "verdict": "good",
+   "headline": "Working normally.",
+   "connector": {
+    "state": "bound",
+    "title": "Rheem"
+   },
+   "source": "esphome",
+   "guest_shared": false,
+   "sensitivity": "normal",
+   "values": {
+    "online": [
+     true,
+     "-2m"
+    ],
+    "mode": [
+     "electric",
+     "-2m"
+    ],
+    "mode_setting": [
+     "electric",
+     "-2m"
+    ],
+    "hot_water_pct": [
+     72,
+     "-2m"
+    ],
+    "upper_tank_temp": [
+     52.5,
+     "-2m"
+    ],
+    "lower_tank_temp": [
+     38.4,
+     "-2m"
+    ],
+    "ambient_temp": [
+     14.2,
+     "-2m"
+    ],
+    "evaporator_temp": [
+     9.0,
+     "-2m"
+    ],
+    "suction_temp": [
+     7.5,
+     "-2m"
+    ],
+    "discharge_temp": [
+     61.0,
+     "-2m"
+    ],
+    "power_w": [
+     0,
+     "-2m"
+    ],
+    "compressor_on": [
+     false,
+     "-2m"
+    ],
+    "element_on": [
+     false,
+     "-2m"
+    ],
+    "setpoint": [
+     51.5,
+     "-2m"
+    ],
+    "alarm_codes": [
+     [],
+     "-2m"
+    ],
+    "vacation_on": [
+     false,
+     "-2m"
+    ]
+   },
+   "control_state": "ok",
+   "controls": {
+    "mode": {
+     "guest": false,
+     "budget": "3 of 4 mode changes left today",
+     "soft": true
+    },
+    "setpoint": {
+     "guest": false,
+     "budget": "5 of 6 temperature changes left today",
+     "soft": true,
+     "grid": {
+      "lo": 43.5,
+      "hi": 60,
+      "step": 0.5
+     }
+    },
+    "vacation": {
+     "guest": false
+    }
+   },
+   "override": {
+    "id": 77,
+    "control": "mode",
+    "intent": "eco",
+    "reported": "electric",
+    "since": "-40m"
+   },
+   "stay": "Guests are staying now. They'll notice a change in hot water.",
+   "force_text": "This goes over today's limit, which protects the compressor. Send it anyway?",
+   "incidents": [],
+   "identity": [
+    {
+     "name": "name",
+     "label": "Name",
+     "value": "Water heater",
+     "source": "admin",
+     "edited": true
+    },
+    {
+     "name": "room",
+     "label": "Room",
+     "value": "Mechanical room",
+     "source": "connector"
+    },
+    {
+     "name": "model",
+     "label": "Model",
+     "value": "Rheem ProTerra 50 gal",
+     "source": "device"
+    },
+    {
+     "name": "serial",
+     "label": "Serial",
+     "value": "••••••3417",
+     "source": "device",
+     "masked": true
+    }
+   ],
+   "changes": [
+    {
+     "at": "-50m",
+     "control": "mode",
+     "value": "eco",
+     "who": "Stefan",
+     "state": "observed"
+    },
+    {
+     "at": "-1d",
+     "control": "setpoint",
+     "value": 51.5,
+     "who": "Stefan",
+     "state": "observed"
+    },
+    {
+     "at": "-3d",
+     "control": "mode",
+     "value": "high_demand",
+     "who": "Stefan",
+     "state": "observed",
+     "forced": true
+    },
+    {
+     "at": "-4d",
+     "control": "vacation",
+     "value": false,
+     "who": "Stefan",
+     "state": "timed_out"
+    }
+   ],
+   "recent_events": [
+    {
+     "at": "-40m",
+     "label": "Mode changed at the heater",
+     "text": "Electric"
+    }
+   ],
+   "history": {
+    "gaps": [
+     [
+      "-9h",
+      "-8h"
+     ]
+    ],
+    "bands": {
+     "mode_setting": [
+      [
+       "-31d",
+       "eco"
+      ],
+      [
+       "-3d",
+       "high_demand"
+      ],
+      [
+       "-66h",
+       "eco"
+      ],
+      [
+       "-40m",
+       "electric"
+      ]
+     ]
+    },
+    "series": {
+     "hot_water_pct": {
+      "amp": 18,
+      "min": 5,
+      "max": 100
+     },
+     "upper_tank_temp": {
+      "amp": 4
+     }
+    }
+   }
+  }
+ ]
+}

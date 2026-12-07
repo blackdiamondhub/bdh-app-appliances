@@ -1,0 +1,147 @@
+{
+ "rev": 41,
+ "units": "metric",
+ "tz": "America/Vancouver",
+ "now": "2026-12-08T10:27:00",
+ "found": [],
+ "hub_incidents": [],
+ "appliances": [
+  {
+   "key": "govee-deck",
+   "type": "lights/1",
+   "name": "Deck lights",
+   "verdict": "good",
+   "headline": "Working normally.",
+   "connector": {
+    "state": "bound",
+    "title": "Govee"
+   },
+   "source": "cloud",
+   "guest_shared": true,
+   "values": {
+    "online": [
+     true,
+     "-4m"
+    ],
+    "on": [
+     true,
+     "-4m"
+    ],
+    "brightness_pct": [
+     60,
+     "-4m"
+    ]
+   },
+   "control_state": "ok",
+   "controls": {
+    "power": {
+     "guest": true
+    },
+    "brightness_pct": {
+     "guest": true
+    }
+   },
+   "vendor": {
+    "title": "Govee",
+    "nav": "hub_app",
+    "args": [
+     "govee"
+    ],
+    "guest": true
+   },
+   "history": {
+    "bands": {
+     "on": [
+      [
+       "-31d",
+       false
+      ],
+      [
+       "-26h",
+       true
+      ],
+      [
+       "-16h",
+       false
+      ],
+      [
+       "-3h",
+       true
+      ]
+     ]
+    },
+    "series": {
+     "brightness_pct": {
+      "amp": 20,
+      "min": 0,
+      "max": 100
+     }
+    }
+   }
+  },
+  {
+   "key": "petkit-cat",
+   "type": "pet_feeder/1",
+   "name": "Cat feeder",
+   "verdict": "good",
+   "headline": "Working normally.",
+   "connector": {
+    "state": "bound",
+    "title": "PetKit"
+   },
+   "source": "cloud",
+   "guest_shared": true,
+   "values": {
+    "online": [
+     true,
+     "-6m"
+    ],
+    "feeding": [
+     false,
+     "-6m"
+    ],
+    "food_low": [
+     false,
+     "-6m"
+    ],
+    "last_fed_at": [
+     1796740200.0,
+     "-3h"
+    ],
+    "last_fed_portions": [
+     2,
+     "-3h"
+    ]
+   },
+   "vendor": {
+    "title": "PetKit",
+    "nav": "hub_app",
+    "args": [
+     "petkit"
+    ],
+    "guest": true
+   },
+   "history": {
+    "feeds": {
+     "times": [
+      "07:30",
+      "17:30"
+     ],
+     "portions": 2
+    },
+    "bands": {
+     "food_low": [
+      [
+       "-31d",
+       false
+      ],
+      [
+       "-20h",
+       true
+      ]
+     ]
+    }
+   }
+  }
+ ]
+}

@@ -1,81 +1,564 @@
+"""App tests (plan §6.3, M8b-1): every page over every fixture, both roles, words and guest rules.
+
+Views are called directly with ``request.user``/``bdh_fixture``/``bdh_now`` set, so the same tests run
+under ``tests_settings`` and inside the hub (app-ci), whatever URL prefix the hub mounts the app at.
+"""
+import html
 import json
+import pathlib
+import re
+from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from bdh_sdk import ADMIN, GUEST
-from bdh_sdk.testing import FakeBroker, assert_plugin_importable
-from bdh_sdk.tools import ToolError
-from django.test import Client, RequestFactory, TestCase
-from django.urls import reverse
+from bdh_sdk import units as hub_units
+from bdh_sdk.plugins import valid_permission
+from bdh_sdk.testing import assert_plugin_importable
+from django.http import Http404
+from django.test import RequestFactory, SimpleTestCase, override_settings
 
-from home_appliances import assistant, homepage, service, views
+from home_appliances import charts, homepage, hubdata, labels, present, views
 from home_appliances.plugin import spec
 
+TZ = ZoneInfo("America/Vancouver")
+NOW = datetime(2026, 12, 8, 10, 27, tzinfo=TZ)
+ADMIN_USER = SimpleNamespace(is_authenticated=True, is_active=True, is_staff=True, username="admin", pk=1, id=1)
+GUEST_USER = SimpleNamespace(is_authenticated=False, is_active=False, is_staff=False, username="", pk=None, id=None)
+#: Words that mean a value or key leaked to the screen.
+LEAKS = re.compile(r"\b(None|null|undefined|NaN|True|False|nan)\b")
+SENSOR_KEYS = sorted({s for t in labels.SENSOR_LABELS.values() for s in t if "_" in s}, key=len, reverse=True)
 
-# TestCase, not SimpleTestCase: inside the hub (app-ci) a page view saves a
-# session, which needs the database.
-class AppTests(TestCase):
-    def setUp(self):
-        self.broker = FakeBroker.for_plugin(spec, install=True).start()
-        self.addCleanup(self.broker.stop)
-        self.factory = RequestFactory()
 
-    def test_plugin_import_and_tile_status(self):
+def visible_text(body):
+    """What a person can read: tag text plus the how-to templates; no attributes, scripts or styles."""
+    body = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", body)
+    body = re.sub(r"(?s)<!--.*?-->", " ", body)
+    body = re.sub(r"(?s)<[^>]+>", " ", body)
+    return re.sub(r"\s+", " ", html.unescape(body))
+
+
+class Pages(SimpleTestCase):
+    factory = RequestFactory()
+
+    def call(self, view, fixture, role=ADMIN, *args, method="get", data=None, now=NOW, **query):
+        path = "/"
+        if method == "get":
+            request = self.factory.get(path, query)
+        else:
+            request = self.factory.post(path, data=json.dumps(data or {}), content_type="application/json")
+        request.user = ADMIN_USER if role == ADMIN else GUEST_USER
+        request.bdh_fixture, request.bdh_now = fixture, now
+        request._dont_enforce_csrf_checks = True
+        return view(request, *args)
+
+    def page(self, view, fixture, role=ADMIN, *args, **query):
+        resp = self.call(view, fixture, role, *args, **query)
+        self.assertEqual(resp.status_code, 200, f"{view.__name__} {fixture} {role}")
+        return resp.content.decode()
+
+    def keys(self, fixture, role=ADMIN):
+        try:
+            view = hubdata.FixtureHub(fixture, now=NOW).view(role)
+        except hubdata.HubUnavailable:
+            return []
+        return [a["key"] for a in view["appliances"]]
+
+    def assert_clean(self, body, where):
+        text = visible_text(body)
+        m = LEAKS.search(text)
+        self.assertIsNone(m, f"{where}: a raw value on screen: …{text[max(0, (m.start() if m else 0) - 60):(m.end() if m else 0) + 20]}…")
+        for key in SENSOR_KEYS:
+            self.assertNotIn(key, text, f"{where}: sensor key {key!r} on screen")
+        self.assertNotRegex(body, r'href="/(settings|appliances)\b', f"{where}: a raw hub link (use data-bdh-nav)")
+        self.assertNotIn("{{", text, where)
+        self.assertNotIn("{%", text, where)
+
+    # -- every page, every fixture, both roles ----------------------------------------------------------
+    def test_every_fixture_renders_clean_for_both_roles(self):
+        names = hubdata.fixture_names()
+        self.assertGreaterEqual(len(names), 20)
+        for name in names:
+            for role in (ADMIN, GUEST):
+                with self.subTest(fixture=name, role=role):
+                    self.assert_clean(self.page(views.index, name, role), f"index {name} {role}")
+                    for key in self.keys(name, role):
+                        for tab in ("now", "history"):
+                            self.assert_clean(self.page(views.detail, name, role, key, tab=tab, range="7d"),
+                                              f"detail {name} {key} {role}")
+                        if role == ADMIN:
+                            self.assert_clean(self.page(views.changes, name, role, key), f"changes {name} {key}")
+                            self.assert_clean(self.page(views.details, name, role, key), f"details {name} {key}")
+
+    def test_night_theme_follows_hub_time(self):
+        self.assertNotIn("theme-night", self.page(views.index, "sp_like"))
+        self.assertIn("theme-night", self.page(views.index, "sp_like", now=NOW.replace(hour=20, minute=10)))
+
+    # -- guests ---------------------------------------------------------------------------------------
+    def test_guest_never_sees_the_heater_or_admin_parts(self):
+        body = self.page(views.index, "sp_like", GUEST)
+        text = visible_text(body)
+        self.assertNotIn("Water heater", text)
+        for word in ("Settings →", "Acknowledge", "How-to", "Recent changes", "About"):
+            self.assertNotIn(word, text)
+        self.assertNotIn("Water flow is lower", text, "guests get the guest-safe headline, never the hub's text")
+        with self.assertRaises(Http404):
+            self.call(views.detail, "sp_like", GUEST, "rheem-wh")
+
+    def test_guest_sees_history_of_shared_appliances(self):
+        body = self.page(views.detail, "guest_shared", GUEST, "arctic-hp1", tab="history")
+        self.assertIn('data-tab="history"', body)
+        self.assertIn("<svg", body)
+        self.assertNotIn("Recent changes", visible_text(body))
+        self.assertNotIn("About", visible_text(body))
+
+    def test_guest_admin_pages_are_404(self):
+        for view in (views.changes, views.details):
+            with self.subTest(view=view.__name__), self.assertRaises(Http404):
+                self.call(view, "sp_like", GUEST, "arctic-hp1")
+
+    def test_guest_controls_are_hidden_not_disabled(self):
+        body = self.page(views.detail, "control_off_admin", ADMIN, "rheem-wh")
+        self.assertIn("Control is off.", visible_text(body))
+        self.assertEqual(self.keys("control_off_admin", GUEST), [])
+        lights = self.page(views.detail, "sp_like", GUEST, "govee-deck")
+        self.assertIn("Turn off", visible_text(lights))
+        self.assertNotIn(" disabled", lights.split('aria-label="Controls"')[1].split("</section>")[0])
+
+    def test_guest_never_gets_water_heater_control_even_if_shared(self):
+        view = hubdata.FixtureHub("sp_like", now=NOW)
+        view.raw["appliances"][2]["guest_shared"] = True
+        view.raw["appliances"][2]["controls"]["mode"]["guest"] = True
+        self.assertNotIn("rheem-wh", [a["key"] for a in view.view(GUEST)["appliances"]])
+
+    def test_guest_empty_state(self):
+        text = visible_text(self.page(views.index, "guest_nothing", GUEST))
+        self.assertIn("No appliances are shared with guests.", text)
+
+    # -- states and words ---------------------------------------------------------------------------------
+    def test_admin_empty_state(self):
+        body = self.page(views.index, "empty_admin")
+        self.assertIn("No appliances yet.", visible_text(body))
+        self.assertIn('data-bdh-nav="hub_settings_connectors"', body)
+
+    def test_connector_states_have_words_and_links(self):
+        cases = {
+            "no_connector_since": ("No connector", "No connector since Nov 29."),
+            "mapping_error": ("Not set up", "Two readings are mapped to Tank (top). Pick one."),
+            "being_removed": ("Being removed", "Being removed. The hub keeps trying."),
+            "found_one": ("Arctic found 1 more appliance.", "Review it in Settings → Connectors ›"),
+            "stale_offline": ("Not updating · Last reading", "The Arctic connector isn't running."),
+            "hub_unreachable": ("Can't reach the hub right now. Trying again.", "Heat pump 1"),
+            "hub_down": ("Can't reach the hub right now. Trying again.", ""),
+            "hub_incident": ("Appliance history isn't saving", "Problem"),
+        }
+        for name, words in cases.items():
+            with self.subTest(fixture=name):
+                text = visible_text(self.page(views.index, name))
+                for w in words:
+                    self.assertIn(w, text)
+
+    def test_detail_states(self):
+        cases = {
+            ("incident_family_hidden_child", "arctic-hp2"): ["1 more alert about this is only on the hub. · 8:57 AM",
+                                                              "How-to", "Acknowledge"],
+            ("incident_history_only", "arctic-hp1"): ["History is missing for 2 hours", "Acknowledge"],
+            ("incident_acked", "arctic-hp2"): ["Acknowledged 9:57 AM by Stefan"],
+            ("maintenance_due", "rheem-wh"): ["Maintenance", "Clean the air filter", "Due since Dec 1"],
+            ("override_active", "rheem-wh"): ["Changed at the heater to Electric at 9:47 AM.", "Set back to Energy Saver",
+                                              "Keep Electric"],
+            ("cap_reached", "rheem-wh"): ["Limit reached · try at 1:27 PM"],
+            ("control_stopped", "rheem-wh"): ["The Rheem connector isn't running.", "Settings → Apps ›"],
+            ("sp_like", "rheem-wh"): ["3 of 4 mode changes left today", "Send anyway", "Not shown to guests",
+                                      "Recent changes", "Rheem ProTerra 50 gal", "Mode changed at the heater"],
+            ("sp_like", "petkit-cat"): ["Open PetKit ›", "Food low", "7:30 AM"],
+            ("imperial", "rheem-wh"): ["°F"],
+        }
+        for (name, key), words in cases.items():
+            with self.subTest(fixture=name, key=key):
+                text = visible_text(self.page(views.detail, name, ADMIN, key))
+                for w in words:
+                    self.assertIn(w, text)
+        self.assertNotIn("°C", visible_text(self.page(views.detail, "imperial", ADMIN, "rheem-wh")))
+
+    def test_reported_mode_stays_marked_when_control_is_off(self):
+        """Defect 4 (today's hub page): with control off the reported mode lost its highlight."""
+        for name in ("control_off_admin", "control_stopped", "cap_reached", "sp_like"):
+            with self.subTest(fixture=name):
+                body = self.page(views.detail, name, ADMIN, "rheem-wh")
+                seg = body.split('role="radiogroup" aria-labelledby="ha-l-mode"')[1].split("</div>")[0]
+                checked = re.findall(r'aria-checked="true"[^>]*class="ha-reported"', seg)
+                self.assertEqual(len(checked), 1, seg)
+
+    def test_no_event_data_or_raw_keys_in_recent_events(self):
+        view = hubdata.FixtureHub("sp_like", now=NOW)
+        view.raw["appliances"][0]["recent_events"].append(
+            {"at": "-1m", "label": "Fault", "data": {"fault_codes": ["E07"], "raw": "x"}})
+        a = view.view(ADMIN)["appliances"][0]
+        events = present.about(a, view.view(ADMIN), TZ, ADMIN)["events"]
+        self.assertNotIn("raw", json.dumps(events))
+        self.assertNotIn("fault_codes", json.dumps(events))
+
+    def test_cards_sort_worst_first_and_summary_says_it(self):
+        ov = present.overview(hubdata.FixtureHub("sp_like", now=NOW).view(ADMIN), ADMIN)
+        self.assertEqual([c["verdict"] for c in ov["cards"]][:2], ["check", "check"])
+        self.assertEqual(ov["summary"]["big"], "2 appliances need a look")
+
+    def test_summary_accounts_for_every_appliance_it_counts(self):
+        """The sub-line names each appliance the headline counts, or says how many more there are."""
+        for name in hubdata.fixture_names():
+            for role in (ADMIN, GUEST):
+                try:
+                    view = hubdata.FixtureHub(name, now=NOW).view(role)
+                except hubdata.HubUnavailable:
+                    continue
+                if not view or view.get("unreachable"):
+                    continue
+                ov = present.overview(view, role)
+                s = ov["summary"]
+                bad = [c for c in ov["cards"] if c["verdict"] != "good"]
+                with self.subTest(fixture=name, role=role):
+                    if not bad:
+                        continue
+                    named = [c for c in bad if f"{c['name']}:" in s["sub"]]
+                    more = re.search(r"And (\d+) more\.", s["sub"])
+                    self.assertEqual(len(named) + (int(more.group(1)) if more else 0), len(bad), s["sub"])
+
+    def test_no_calm_banner_or_tile_while_a_hub_incident_is_open(self):
+        for name in hubdata.fixture_names():
+            try:
+                view = hubdata.FixtureHub(name, now=NOW).view(ADMIN)
+            except hubdata.HubUnavailable:
+                continue
+            if not view or view.get("unreachable") or not present.open_hub_incidents(view, ADMIN):
+                continue
+            with self.subTest(fixture=name):
+                s = present.overview(view, ADMIN)["summary"]
+                self.assertNotIn("Everything", s["big"] + s["sub"])
+                self.assertNotEqual(present.tile_line(view, ADMIN)[0], "All good")
+        # Guests never see hub incidents, so they don't change the guest's words.
+        g = present.overview(hubdata.FixtureHub("hub_incident", now=NOW).view(GUEST), GUEST)
+        self.assertEqual(g["hub_incidents"], [])
+
+    # -- the tile (Q1: no false calm for an admin) ---------------------------------------------------
+    def test_tile_lines_per_role(self):
+        cases = {
+            ("sp_like", ADMIN): "2 need a look", ("sp_like", GUEST): "2 need a look",
+            ("urgent_unshared", ADMIN): "Water heater: urgent", ("urgent_unshared", GUEST): "All good",
+            ("maintenance_due", ADMIN): "Water heater: maintenance due",
+            ("empty_admin", ADMIN): "No appliances yet", ("guest_nothing", GUEST): "Nothing shared",
+            ("hub_unreachable", ADMIN): "Can't check right now", ("hub_down", GUEST): "Can't check right now",
+            ("stale_offline", ADMIN): "2 need a look",
+            ("hub_incident", ADMIN): "Hub: problem", ("hub_incident", GUEST): "All good",
+        }
+        for (name, role), line in cases.items():
+            with self.subTest(fixture=name, role=role), override_settings(BDH_APPLIANCES_FIXTURE=name):
+                st = homepage.status(mode=role)
+                self.assertEqual(st.text, line)
+                if line == "Can't check right now":
+                    self.assertFalse(st.fresh)
+
+    def test_tile_never_says_all_good_when_anything_is_stale(self):
+        view = hubdata.FixtureHub("stale_offline", now=NOW).view(ADMIN)
+        for role in (ADMIN,):
+            self.assertNotEqual(present.tile_line(view, role)[0], "All good")
+        self.assertEqual(present.tile_line(None, ADMIN), ("Can't check right now", "warn"))
+
+    # -- writes and JSON -------------------------------------------------------------------------------
+    def test_writes_answer_not_yet_and_change_nothing(self):
+        resp = self.call(views.action, "sp_like", ADMIN, method="post", data={"op": "command", "key": "rheem-wh",
+                                                                             "control": "mode", "value": "eco"})
+        self.assertEqual(resp.status_code, 501)
+        self.assertIn("isn't installed yet", json.loads(resp.content)["error"])
+        resp = self.call(views.details, "sp_like", ADMIN, "rheem-wh", method="post", data={})
+        self.assertIn("isn't installed yet", visible_text(resp.content.decode()))
+
+    def test_chart_json(self):
+        for key, cid in (("arctic-hp1", "water"), ("rheem-wh", "tank"), ("govee-deck", "light"), ("petkit-cat", "feeds")):
+            for rng in ("24h", "7d", "30d"):
+                with self.subTest(key=key, range=rng):
+                    resp = self.call(views.chart, "sp_like", ADMIN, key, id=cid, range=rng, w="390", phone="1")
+                    self.assertEqual(resp.status_code, 200)
+                    out = json.loads(resp.content)
+                    self.assertTrue(out["svg"].startswith("<svg"))
+                    self.assertTrue(all({"x", "t"} <= set(p) for p in out["points"]))
+        self.assertEqual(self.call(views.chart, "sp_like", ADMIN, "arctic-hp1", id="water", range="1y").status_code, 400)
+        with self.assertRaises(Http404):
+            self.call(views.chart, "sp_like", ADMIN, "arctic-hp1", id="nope")
+        with self.assertRaises(Http404):
+            self.call(views.chart, "sp_like", GUEST, "rheem-wh", id="tank")
+
+    def test_rev(self):
+        self.assertEqual(json.loads(self.call(views.rev, "sp_like").content)["rev"], 41)
+        self.assertTrue(json.loads(self.call(views.rev, "hub_down").content)["unreachable"])
+
+
+class Charts(SimpleTestCase):
+    def hub(self, points):
+        class Hub:
+            def series(self, key, sensor, since, until, step):
+                return points(since, until, step)
+
+            def segments(self, *a):
+                return []
+
+            def feeds(self, *a):
+                return []
+        return Hub()
+
+    def render(self, points, width=820, phone=False):
+        a = {"key": "k", "type": "heat_pump/1", "values": {"outdoor_temp": {"value": 1, "at": NOW}}, "history": {}}
+        view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
+        return charts.render(self.hub(points), a, view, "outdoor", "24h", width, phone)
+
+    def test_empty_one_and_many_points(self):
+        empty = self.render(lambda s, u, st: [])
+        self.assertIn("No data", visible_text(empty["svg"]))
+        one = self.render(lambda s, u, st: [[u.timestamp() - 60, 3.0]])
+        self.assertTrue(one["svg"].startswith("<svg"))
+        many = self.render(lambda s, u, st: [[s.timestamp() + i * 17, (i % 50) / 5.0] for i in range(5000)])
+        self.assertLessEqual(len(many["points"]), 600)
+        self.assertLess(len(many["svg"]), 120_000)
+
+    def test_gaps_are_not_bridged(self):
+        def pts(s, u, st):
+            out = []
+            t = s.timestamp()
+            while t < u.timestamp():
+                out.append([t, None if s.timestamp() + 3600 * 5 < t < s.timestamp() + 3600 * 8 else 4.0])
+                t += st
+            return out
+        svg = self.render(pts)["svg"]
+        self.assertIn("No data", svg)
+        path = re.search(r'<path class="l1" d="([^"]+)"', svg).group(1)
+        self.assertEqual(path.count("M"), 2, "a gap starts a new subpath")
+
+    def test_phone_and_narrow_widths(self):
+        for w in (320, 390, 601, 900, 1920):
+            with self.subTest(width=w):
+                out = self.render(lambda s, u, st: [[s.timestamp() + i * st, i % 7] for i in range(288)], w, w <= 600)
+                self.assertIn(f'viewBox="0 0 {w} ', out["svg"])
+
+    def render_chart(self, chart_id, points, width, phone):
+        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
+        return charts.render(self.hub(points), a, view, chart_id, "30d", width, phone)
+
+    def test_lines_of_one_kind_share_a_unit(self):
+        """Idle power (85 W) next to heat out (6.9 kW) must be one kW axis, not W and kW."""
+        class Hub:
+            def series(self, key, sensor, since, until, step):
+                v = 85 if sensor == "power_w" else 6900
+                return [[since.timestamp() + i * step, v + i % 5] for i in range(100)]
+
+            def segments(self, *a):
+                return []
+
+            def feeds(self, *a):
+                return []
+        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
+        svg = charts.render(Hub(), a, view, "power", "24h", 900, False)["svg"]
+        self.assertNotIn('class="ax2"', svg)
+        self.assertIn("Power 0.1 kW", visible_text(svg))
+
+    def test_axis_never_crosses_zero_for_one_signed_data(self):
+        """An idle pump (heat out 0 W) must not get a "−50 W" tick: padding stops at zero."""
+        for vals in ([0.0, 0.0, 85.0], [0.0] * 5, [3.0, 7.0], [-6.0, -2.0], [-3.0, 0.0]):
+            lo, hi = charts._scales([{"unit": " W", "v": vals}])[0][:2]
+            if min(vals) >= 0:
+                self.assertGreaterEqual(lo, 0, vals)
+            if max(vals) <= 0 and min(vals) < 0:
+                self.assertLessEqual(hi, 0, vals)
+            self.assertLessEqual(lo, min(vals)); self.assertGreaterEqual(hi, max(vals))
+
+    def test_each_unit_has_its_own_axis(self):
+        """The tank temperature was drawn against the hot-water % axis (126°F sat at "60%")."""
+        values = {"hot_water_pct": 70, "upper_tank_temp": 52, "outlet_temp": 42, "inlet_temp": 38, "outdoor_temp": -6,
+                  "power_w": 2100, "heat_out_w": 6900, "cop": 3.2, "brightness_pct": 60}
+
+        class Hub:
+            def series(self, key, sensor, since, until, step):
+                return [[since.timestamp() + i * step, values.get(sensor, 1) + i % 5] for i in range(200)]
+
+            def segments(self, *a):
+                return []
+
+            def feeds(self, *a):
+                return []
+        for contract, specs in charts.CHARTS.items():
+            for spec in specs:
+                if spec.get("kind") == "feeds":
+                    continue
+                for phone, width in ((False, 900), (True, 390)):
+                    a = {"key": "k", "type": contract, "values": {}, "history": {}}
+                    view = {"now": NOW, "tz": "America/Vancouver", "units": "imperial", "appliances": [a]}
+                    with self.subTest(contract=contract, chart=spec["id"], phone=phone):
+                        svg = charts.render(Hub(), a, view, spec["id"], "24h", width, phone)["svg"]
+                        left = re.findall(r'<text class="ax" [^>]*text-anchor="end"[^>]*>([^<]+)<', svg)
+                        right = re.findall(r'<text class="ax2" x="([\d.]+)"[^>]*>([^<]+)<', svg)
+                        sensors = [s[0][0] for s in spec["lines"]]
+                        units = {charts._convert(s, [1.0], hub_units.units("imperial"))[1] for s in sensors}
+                        if len(units) == 2:
+                            self.assertTrue(right, "a second unit needs its own axis")
+                            self.assertNotEqual({l[-1] for l in left}, {r[1][-1] for r in right})
+                            x1 = float(re.search(r'data-x1="([\d.]+)"', svg).group(1))
+                            for x, label in right:
+                                self.assertLessEqual(float(x) + len(label) * 14 * 0.55, width, label)
+                                self.assertGreater(float(x), x1)
+                            for m in re.finditer(r'<text class="lab\d" x="([\d.]+)"[^>]*>([^<]+)<', svg):
+                                if not phone:
+                                    self.assertGreater(float(m.group(1)), max(float(x) for x, _l in right),
+                                                       "end labels sit right of the second axis")
+                        else:
+                            self.assertFalse(right, "one unit, one axis")
+
+    def test_tick_labels_fit_left_of_the_axis(self):
+        """30-day power reached 15 kW and the tick label "15.0 kW" was clipped at the left edge."""
+        out = self.render_chart("power", lambda s, u, st: [[s.timestamp() + i * st, 2000 + (i % 9) * 1500] for i in range(300)], 900, False)
+        x0 = float(re.search(r'data-x0="([\d.]+)"', out["svg"]).group(1))
+        for label in re.findall(r'<text class="ax" x="[\d.]+" y="[\d.]+" text-anchor="end"[^>]*>([^<]+)<', out["svg"]):
+            self.assertGreaterEqual(x0 - 8, len(label) * 16 * 0.55, label)
+            self.assertNotRegex(label, r"\.0 kW$", "a whole-number tick has no decimals")
+
+    def test_narrow_charts_put_labels_above_the_plot(self):
+        """On a phone the end labels sat on top of the lines; they belong in a legend above the plot."""
+        for w in (300, 390, 560):
+            with self.subTest(width=w):
+                out = self.render_chart("water", lambda s, u, st: [[s.timestamp() + i * st, 30 + i % 11] for i in range(300)], w, True)
+                top = min(float(y) for y in re.findall(r'<line class="gl" [^>]*y1="([\d.]+)"', out["svg"]))
+                labs = re.findall(r'<text class="lab\d" x="([\d.]+)" y="([\d.]+)"[^>]*>([^<]+)<', out["svg"])
+                self.assertEqual(len(labs), 2)
+                for x, y, text in labs:
+                    self.assertLess(float(y), top, text)
+                    self.assertLessEqual(float(x) + len(text) * 15 * 0.56, w, text)
+
+    def test_every_chart_line_sensor_has_a_label(self):
+        for contract, specs in charts.CHARTS.items():
+            for c in specs:
+                for sensors, _lbl in c.get("lines", ()):
+                    for s in sensors:
+                        self.assertIn(s, labels.SENSOR_LABELS[contract], (contract, s))
+
+
+class Words(SimpleTestCase):
+    def test_every_contract_sensor_has_a_label(self):
+        from bdh_sdk import appliances as ap
+
+        for contract in labels.SENSOR_LABELS:
+            for sensor in ap.get_type(contract).sensors:
+                with self.subTest(contract=contract, sensor=sensor):
+                    self.assertIn(sensor, labels.SENSOR_LABELS[contract])
+                    self.assertNotEqual(labels.label(contract, sensor), "Other reading")
+
+    def test_words_never_show_underscores(self):
+        for v in ("hot_water", "anti_legionella", "x_y_z"):
+            self.assertNotIn("_", labels.words(v))
+
+    def test_value_text_units(self):
+        from bdh_sdk import units as hub_units
+
+        m, i = hub_units.units("metric"), hub_units.units("imperial")
+        self.assertEqual(present.value_text("heat_pump/1", "outdoor_temp", -6.5, m), "−6°C")
+        self.assertEqual(present.value_text("heat_pump/1", "outdoor_temp", -6.5, i), "20°F")
+        self.assertEqual(present.value_text("heat_pump/1", "power_w", 2150, m), "2.1 kW")
+        self.assertEqual(present.value_text("heat_pump/1", "cop", None, m), "—")
+        self.assertEqual(present.value_text("heat_pump/1", "fault_codes", [], m), "Clear")
+
+
+class Styles(SimpleTestCase):
+    def test_every_list_resets_the_sdk_li_style(self):
+        """The SDK base.css styles every <li> as a centred flex box (its menu); a list of ours that doesn't reset
+        it renders centred with no numbers (the How-to steps did). Every ul/ol class needs its own li rule."""
+        root = pathlib.Path(views.__file__).parent
+        css = (root / "static/home_appliances/app.css").read_text(encoding="utf-8")
+        found = 0
+        for tpl in (root / "templates/home_appliances").glob("*.html"):
+            for cls in re.findall(r'<(?:ul|ol) class="([\w-]+)', tpl.read_text(encoding="utf-8")):
+                found += 1
+                rule = re.search(r"\." + re.escape(cls) + r" li \{([^}]*)\}", css)
+                self.assertIsNotNone(rule, f"{tpl.name}: .{cls} li has no rule")
+                for prop in ("display:", "flex:", "min-width:", "text-align:"):
+                    self.assertIn(prop, rule.group(1), f".{cls} li must reset {prop}")
+        self.assertGreater(found, 0)
+        for tpl in (root / "templates/home_appliances").glob("*.html"):
+            self.assertNotRegex(tpl.read_text(encoding="utf-8"), r"<(?:ul|ol)(?: |>)(?!class=)", f"{tpl.name}: a list with no class")
+
+
+    def test_sentence_and_link_are_one_run_of_text(self):
+        """A bare sentence then a 48 px link inside the flex .ha-cardline wrapped as two blocks with a gap
+        on phones (the feeder's "…are in / Open PetKit ›"). Text + link rows must use the inline .ha-vendor."""
+        root = pathlib.Path(views.__file__).parent
+        for tpl in (root / "templates/home_appliances").glob("*.html"):
+            for m in re.finditer(r'class="ha-cardline( [\w -]+)?">\{\{ [\w.]+ \}\} \{% include "home_appliances/_nav',
+                                 tpl.read_text(encoding="utf-8")):
+                self.assertIn("ha-vendor", m.group(1) or "", f"{tpl.name}: {m.group(0)}")
+        css = (root / "static/home_appliances/app.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.ha-cardline\.ha-vendor \{ display: block; \}")
+
+
+class Manifest(SimpleTestCase):
+    def test_plugin_importable_and_permissions_valid(self):
         assert_plugin_importable("home_appliances.plugin")
-        self.assertIn("off", homepage.status().text)
+        for p in spec.permissions:
+            with self.subTest(permission=p):
+                self.assertTrue(valid_permission(p), p)
+        self.assertNotIn("appliances.control:*", spec.permissions)
+        self.assertEqual((spec.lifecycle, spec.memory_mb, spec.network), ("on_demand", 128, "none"))
 
-    def test_page_and_public_state_do_not_expose_secrets(self):
-        self.broker.secrets[("home_appliances", "api_token")] = "never-serialize-this"
-        response = self.client.get(reverse("home_appliances_state"))
-        self.assertEqual(response.status_code, 200)
-        self.assertFalse(response.json()["can_control"])
-        self.assertNotIn("never-serialize-this", response.content.decode())
-        self.assertEqual(self.client.get(reverse("home_appliances_index")).status_code, 200)
 
-    def test_guest_cannot_bypass_hidden_control(self):
-        response = self.client.post(reverse("home_appliances_control"),
-                                    {"enabled": True}, content_type="application/json")
-        self.assertEqual(response.status_code, 403)
-        self.assertFalse(service.snapshot()["enabled"])
-        with self.assertRaises(ToolError):
-            assistant.run_tool("set_device", {"enabled": True}, mode=GUEST)
+class Hubdata(SimpleTestCase):
+    def test_fixture_history_is_physically_plausible(self):
+        """Only temperatures may go below zero in fixture history (HP2's idle heat out drew a −50 W axis)."""
+        for name in hubdata.fixture_names():
+            if name == "hub_down":
+                continue
+            hub = hubdata.FixtureHub(name)
+            view = hub.view(ADMIN)
+            for a in view["appliances"]:
+                for sensor, cur in (hub._appliance(a["key"]).get("values") or {}).items():
+                    if not cur or labels.SENSOR_KIND.get(sensor) == "temp" or isinstance(cur[0], bool) or not isinstance(cur[0], (int, float)) or cur[0] < 0:
+                        continue
+                    pts = hub.series(a["key"], sensor, view["now"] - timedelta(days=30), view["now"], 3600)
+                    low = min((v for _, v in pts if v is not None), default=0)
+                    self.assertGreaterEqual(low, 0, f"{name}/{a['key']}/{sensor}")
 
-    def test_admin_http_and_voice_share_operation(self):
-        request = self.factory.post("/", {"enabled": True}, content_type="application/json")
-        request.user = SimpleNamespace(is_authenticated=True, is_active=True, is_staff=True)
-        self.assertEqual(views.control(request).status_code, 200)
-        self.assertTrue(service.snapshot()["enabled"])
-        assistant.run_tool("set_device", {"enabled": False}, mode=ADMIN)
-        self.assertFalse(service.snapshot()["enabled"])
+    def test_segments_from_points(self):
+        segs = hubdata.segments_from_points([[100, "eco"], [200, "eco"], [300, "off"]], 50, 1000, 400)
+        self.assertEqual(segs[0], [50, 100, None])
+        self.assertEqual(segs[1], [100, 300, "eco"])
+        self.assertEqual(segs[-2], [300, 700, "off"], "a reading holds only while fresh")
+        self.assertEqual(segs[-1], [700, 1000, None])
+        self.assertEqual(hubdata.segments_from_points([], 0, 10, 5), [[0, 10, None]])
+        stale = hubdata.segments_from_points([[0, True]], 0, 1000, 100)
+        self.assertEqual(stale, [[0, 100, True], [100, 1000, None]])
 
-    def test_guest_permission_applies_to_both_entry_points(self):
-        self.broker.settings[("home_appliances", "guest_control")] = True
-        response = self.client.post(reverse("home_appliances_control"),
-                                    {"enabled": True}, content_type="application/json")
-        self.assertEqual(response.status_code, 200)
-        assistant.run_tool("set_device", {"enabled": False}, mode=GUEST)
-        self.assertFalse(service.snapshot()["enabled"])
+    def test_pair_feeds_dedupes_equal_reports(self):
+        fed = [[10, 1000], [20, 1000], [30, 2000], [40, None]]
+        portions = [[11, 2], [31, 3]]
+        self.assertEqual(hubdata.pair_feeds(fed, portions), [[1000, 2], [2000, 3]])
 
-    def test_mutation_requires_post_csrf_and_a_boolean(self):
-        url = reverse("home_appliances_control")
-        self.assertEqual(self.client.get(url).status_code, 405)
-        self.assertEqual(Client(enforce_csrf_checks=True).post(
-            url, {"enabled": True}, content_type="application/json").status_code, 403)
-        self.broker.settings[("home_appliances", "guest_control")] = True
-        for invalid in ([], {"enabled": "false"}, {"enabled": True, "extra": 1}):
-            self.assertEqual(self.client.post(url, json.dumps(invalid),
-                                             content_type="application/json").status_code, 400)
-        self.assertFalse(service.snapshot()["enabled"])
+    def test_guest_projection_drops_hub_text_and_unsafe_types(self):
+        view = hubdata.FixtureHub("sp_like", now=NOW).view(GUEST)
+        dumped = json.dumps(view, default=str)
+        for word in ("Water flow is lower", "identity", "changes", "override", "recent_events", "rheem-wh", "found"):
+            if word == "found":
+                self.assertEqual(view["found"], [])
+                continue
+            self.assertNotIn(word, dumped)
 
-    def test_voice_readonly_and_confirmation_contract(self):
-        tools = {tool.id: tool for tool in assistant.tools()}
-        self.assertTrue(tools["device_status"].readonly)
-        self.assertTrue(tools["set_device"].confirm)
-        self.assertNotIn(GUEST, tools["set_device"].modes)
-        self.assertIn("off", assistant.run_tool("device_status", {}, mode=GUEST))
 
-    def test_unavailable_state_is_reported_as_an_error(self):
-        with patch.object(service, "snapshot", side_effect=service.AppError("Device offline.")):
-            response = self.client.get(reverse("home_appliances_state"))
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.json(), {"error": "Device offline."})
+class LiveHubTests(SimpleTestCase):
+    def test_live_hub_maps_state_and_history(self):
+        from bdh_sdk.testing import install_fake_appliances
+
+        with install_fake_appliances(app_id="home_appliances") as fake:
+            fake.add("hp", "heat_pump/1", "Heat pump", values={"online": True, "outdoor_temp": -3.0})
+            live = hubdata.LiveHub()
+            view = live.view(ADMIN)
+            self.assertEqual([a["key"] for a in view["appliances"]], ["hp"])
+            self.assertEqual(view["appliances"][0]["verdict"], "good")
+            self.assertEqual(live.view(GUEST)["appliances"], [], "no guest sharing app-side until the hub's view op")
+            fake.unreachable = True
+            with self.assertRaises(hubdata.HubUnavailable):
+                live.view(ADMIN)

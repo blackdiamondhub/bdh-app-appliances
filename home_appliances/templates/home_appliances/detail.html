@@ -1,0 +1,107 @@
+{% extends "base.html" %}{% load static %}
+{% block title %}{{ d.card.name }} · Appliances{% endblock %}
+{% block navbar_title %}{{ d.card.name }}{% endblock %}
+{% block body_class %}ha-body{% if night %} theme-night{% endif %}{% endblock %}
+{% block extra_head %}{% include "home_appliances/_head.html" %}{% endblock %}
+{% block content %}
+{% include "home_appliances/_icons.html" %}
+{% with c=d.card %}
+<main class="ha-app ha-detail" data-tab-sel="{{ tab }}" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}"
+      data-chart-url="{% url 'home_appliances_chart' c.key %}" data-action-url="{% url 'home_appliances_action' %}" data-key="{{ c.key }}">
+  <h1 class="visually-hidden">{{ c.name }}</h1>
+  <a class="ha-back" href="{% url 'home_appliances_index' %}">‹ All appliances</a>
+  <div class="ha-dhead">
+    <span class="ha-glyph" aria-hidden="true"><svg><use href="#ha-i-{{ c.glyph }}"/></svg></span>
+    <h2>{{ c.name }}</h2>
+    {% include "home_appliances/_pill.html" with p=c.pill %}
+    <span class="ha-grow"></span>
+    {% if c.as_of %}<span class="ha-asof">{{ c.as_of }}</span>{% endif %}
+  </div>
+  {% if unreachable %}
+  <div class="ha-note ha-note-warn" role="status"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg><span class="ha-grow">Can't reach the hub right now. Trying again.</span></div>
+  {% endif %}
+
+  <nav class="ha-tabs" aria-label="Sections" role="tablist">
+    <a role="tab" href="?tab=now" data-ha-tab="now" aria-selected="{% if tab == 'now' %}true{% else %}false{% endif %}">Now</a>
+    {% if charts %}<a role="tab" href="?tab=history" data-ha-tab="history" aria-selected="{% if tab == 'history' %}true{% else %}false{% endif %}">History</a>{% endif %}
+    {% if is_admin %}<a role="tab" href="?tab=changes" data-ha-tab="changes" aria-selected="{% if tab == 'changes' %}true{% else %}false{% endif %}">Changes</a>{% endif %}
+  </nav>
+
+  <div class="ha-cols">
+    <div class="ha-col">
+      <section class="ha-panel" data-tab="now" aria-label="Now">
+        {% if c.show_values and a.values %}
+        <div class="ha-reading"><span class="ha-v">{{ c.big_v }}</span>{% if c.big_u %}<span class="ha-u">{{ c.big_u }}</span>{% endif %}</div>
+        {% if d.now_facts %}<dl class="ha-factgrid">{% for f in d.now_facts %}<div{% if f.warn %} class="ha-warn"{% endif %}>{% if f.label %}<dt>{{ f.label }}</dt>{% endif %}<dd>{% if f.warn %}<svg class="ha-ic" aria-hidden="true"><use href="#ha-i-warn"/></svg>{% endif %}{{ f.value }}</dd></div>{% endfor %}</dl>{% endif %}
+        {% endif %}
+        {% if c.headline %}<p class="ha-headline">{% if c.stale %}<span class="ha-staleword"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg>{{ c.headline }}</span>{% else %}{{ c.headline }}{% endif %}</p>{% endif %}
+        {% for line in c.lines %}<p class="ha-cardline">{% if line.text %}<span>{{ line.text }}</span> {% endif %}{% if line.link %}{% include "home_appliances/_nav.html" with l=line.link %}{% endif %}</p>{% endfor %}
+        {% if d.vendor %}<p class="ha-cardline ha-vendor">{{ d.vendor.text }} {% include "home_appliances/_nav.html" with l=d.vendor.link %}</p>{% endif %}
+        {% if d.readings %}
+        <details class="ha-more"><summary>All readings</summary>
+          <div class="ha-readings" role="table" aria-label="All readings">
+            <div class="ha-rhead" role="row"><span role="columnheader">Reading</span><span role="columnheader">Value</span><span role="columnheader">Age</span></div>
+            {% for r in d.readings %}<div role="row"><span role="cell">{{ r.label }}</span><span role="cell"><b>{{ r.value }}</b></span><span role="cell" class="ha-age">{{ r.age }}</span></div>{% endfor %}
+          </div>
+        </details>
+        {% endif %}
+      </section>
+
+      {% if d.incidents %}
+      <section class="ha-panel" data-tab="now" aria-label="Alerts and maintenance">
+        {% for i in d.incidents %}{% include "home_appliances/_incident.html" with key=c.key %}{% endfor %}
+      </section>
+      {% endif %}
+
+      {% if d.controls %}{% include "home_appliances/_controls.html" with k=d.controls %}{% endif %}
+    </div>
+
+    <div class="ha-col">
+      {% if charts %}
+      <section class="ha-panel ha-history" data-tab="history" aria-label="History">
+        <div class="ha-hhead">
+          <h3>History</h3>
+          <div class="ha-chips" role="radiogroup" aria-label="Range">
+            {% for r in ranges %}<a class="ha-chip{% if r.sel %} ha-sel{% endif %}" role="radio" aria-checked="{% if r.sel %}true{% else %}false{% endif %}" href="?range={{ r.key }}&amp;tab=history" data-ha-range="{{ r.key }}">{{ r.title }}</a>{% endfor %}
+          </div>
+        </div>
+        {% for ch in charts %}
+        <figure class="ha-chartbox" data-chart="{{ ch.id }}">
+          {% if charts|length > 1 or ch.out.band_title %}<figcaption class="ha-ctitle">{{ ch.title }}{% if ch.out.band_title %}<span class="ha-muted"> · {{ ch.out.band_title }} below</span>{% endif %}</figcaption>{% endif %}
+          <div class="ha-readout" aria-live="polite"></div>
+          <div class="ha-svg" data-points="{{ ch.points }}">{% if ch.out %}{{ ch.out.svg|safe }}{% else %}<p class="ha-muted">Can't load history right now.</p>{% endif %}</div>
+        </figure>
+        {% endfor %}
+      </section>
+      {% endif %}
+
+      {% if is_admin %}
+      <section class="ha-panel" data-tab="changes" aria-label="Recent changes">
+        <h3>Recent changes</h3>
+        {% if d.changes %}{% include "home_appliances/_changes.html" with rows=d.changes %}
+        {% else %}<p class="ha-muted">No changes from the hub yet.</p>{% endif %}
+        {% if d.changes %}<a class="ha-link" href="{% url 'home_appliances_changes' c.key %}">All changes ›</a>{% endif %}
+      </section>
+      {% endif %}
+
+      {% if d.about %}
+      <section class="ha-panel" data-tab="now" aria-label="About">
+        <h3>About</h3>
+        {% if d.about.has_identity %}<div class="ha-about"><span>{{ d.about.identity }}</span><a class="ha-link" href="{% url 'home_appliances_details' c.key %}">Edit</a></div>{% endif %}
+        {% for line in d.about.lines %}<div class="ha-about"><span>{{ line.text }}</span>{% if line.link %}{% include "home_appliances/_nav.html" with l=line.link %}{% endif %}</div>{% endfor %}
+        {% if d.about.undelivered %}<div class="ha-about"><span>{{ d.about.undelivered }}</span></div>{% endif %}
+        {% if d.about.events %}
+        <details class="ha-more"><summary>Recent events</summary>
+          <ul class="ha-events">{% for e in d.about.events %}<li><span class="ha-when">{{ e.when }}</span><b>{{ e.label }}</b>{% if e.text %} <span>{{ e.text }}</span>{% endif %}</li>{% endfor %}</ul>
+        </details>
+        {% endif %}
+      </section>
+      {% endif %}
+    </div>
+  </div>
+  {% include "home_appliances/_sheet.html" %}
+  <form hidden>{% csrf_token %}</form>
+</main>
+{% endwith %}
+<script src="{% static 'home_appliances/app.js' %}" defer></script>
+{% endblock %}

@@ -1,0 +1,170 @@
+{
+ "rev": 41,
+ "units": "metric",
+ "tz": "America/Vancouver",
+ "now": "2026-12-08T10:27:00",
+ "found": [],
+ "hub_incidents": [],
+ "appliances": [
+  {
+   "key": "arctic-hp2",
+   "type": "heat_pump/1",
+   "name": "Heat pump 2",
+   "verdict": "check",
+   "headline": "Water flow is lower than usual.",
+   "connector": {
+    "state": "bound",
+    "title": "Arctic"
+   },
+   "source": "connector",
+   "guest_shared": true,
+   "values": {
+    "online": [
+     true,
+     "-1m"
+    ],
+    "working_mode": [
+     "hot_water_heating",
+     "-1m"
+    ],
+    "operation": [
+     "idle",
+     "-1m"
+    ],
+    "compressor_on": [
+     false,
+     "-1m"
+    ],
+    "compressor_hz": [
+     0,
+     "-1m"
+    ],
+    "outlet_temp": [
+     38.0,
+     "-1m"
+    ],
+    "inlet_temp": [
+     37.1,
+     "-1m"
+    ],
+    "tank_temp": [
+     45.2,
+     "-1m"
+    ],
+    "outdoor_temp": [
+     -6.5,
+     "-1m"
+    ],
+    "setpoint": [
+     45,
+     "-1m"
+    ],
+    "power_w": [
+     85,
+     "-1m"
+    ],
+    "heat_out_w": [
+     0,
+     "-1m"
+    ],
+    "cop": [
+     null,
+     "-1m"
+    ],
+    "cop_source": [
+     "calculated",
+     "-1m"
+    ],
+    "flow_lpm": [
+     9.1,
+     "-1m"
+    ],
+    "fan_rpm": [
+     640,
+     "-1m"
+    ],
+    "defrost_on": [
+     false,
+     "-1m"
+    ],
+    "fault_codes": [
+     [],
+     "-1m"
+    ]
+   },
+   "identity": [
+    {
+     "name": "name",
+     "label": "Name",
+     "value": "Heat pump 2",
+     "source": "admin",
+     "edited": true
+    },
+    {
+     "name": "room",
+     "label": "Room",
+     "value": "North wall",
+     "source": "connector"
+    },
+    {
+     "name": "model",
+     "label": "Model",
+     "value": "Arctic 040ZA",
+     "source": "device"
+    },
+    {
+     "name": "serial",
+     "label": "Serial",
+     "value": "••••••0977",
+     "source": "device",
+     "masked": true
+    }
+   ],
+   "recent_events": [
+    {
+     "at": "-2h",
+     "label": "Defrost finished",
+     "text": "4 minutes"
+    },
+    {
+     "at": "-5h",
+     "label": "Defrost started"
+    }
+   ],
+   "history": {
+    "gaps": [],
+    "series": {
+     "flow_lpm": {
+      "amp": 2
+     }
+    }
+   },
+   "incidents": [
+    {
+     "id": 211,
+     "severity": "check",
+     "title": "Low water flow",
+     "headline": "Water flow is lower than usual.",
+     "text": "Flow has been under 12 L/min for 2 hours.",
+     "steps": [
+      "Check the strainer before the heat pump for debris.",
+      "Make sure both isolation valves are fully open.",
+      "If flow stays low, call the installer."
+     ],
+     "guide": {
+      "title": "Clean the water strainer",
+      "url": "https://blackdiamondhub.github.io/howto/arctic-strainer",
+      "args": [
+       "arctic",
+       "strainer"
+      ]
+     },
+     "opened_at": "-2h",
+     "ackable": true,
+     "hidden_text": "1 more alert about this is only on the hub.",
+     "hidden_at": "-90m"
+    }
+   ]
+  }
+ ]
+}
