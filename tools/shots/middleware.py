@@ -27,6 +27,8 @@ class ShotMiddleware:
         # Sensors the "hub" refuses as over budget (the chart's "Try again" state): ``?throttle=`` or a
         # ``shot_throttle`` cookie the shot sets on its own context. Never written back.
         request.bdh_throttle = frozenset(k for k in (request.GET.get("throttle") or request.COOKIES.get("shot_throttle") or "").split(",") if k)
+        # Act like the SDK 0.66 path (no access flag: the guard probes history inside the budget).
+        request.bdh_interim = (request.GET.get("interim") or request.COOKIES.get("shot_interim")) == "1"
         response = self.get_response(request)
         for name, value in picked.items():
             response.set_cookie(f"shot_{name}", value)

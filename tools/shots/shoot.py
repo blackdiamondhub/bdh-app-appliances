@@ -74,6 +74,8 @@ SHOTS = [
     # no vacation) and a heat pump that reports only water out (ux review of the generic pages).
     ("other-heater", "a/tankco-wh/", "fx=other_vendor_heater", [WALL, PHONE], None),
     ("other-heater-history", "a/tankco-wh/", "fx=other_vendor_heater&tab=history", [PHONE], None),
+    ("two-custom-modes", "a/tankco-wh/", "fx=two_custom_modes", [WALL, PHONE], None),
+    ("two-custom-modes-history", "a/tankco-wh/", "fx=two_custom_modes&tab=history", [PHONE], None),
     ("other-heater-readings", "a/tankco-wh/", "fx=other_vendor_heater", [WALL, PHONE],
      "document.querySelector('details.ha-more').open = true"),
     ("other-heater-overview", "", "fx=other_vendor_heater", [WALL, PHONE], None),

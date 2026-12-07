@@ -157,6 +157,18 @@ def guest_projection(view):
     return out
 
 
+def history_access(a):
+    """The view's own answer to "may this visitor see ``a``'s history now": True or False from the projection
+    (M8a-1 ``appliances.view`` sends it per appliance), or None when the view has no flag (SDK 0.66's
+    ``state``), so the caller must ask by other means. Never spends the history budget."""
+    flag = a.get("history_access")
+    return flag if isinstance(flag, bool) else None
+
+
+#: The interim probe's bucket for fixture runs (tests, the shot server): the same shape as the hub's.
+FIXTURE_BUDGET = HistoryBudget()
+
+
 # -- fixtures ------------------------------------------------------------------------------------------
 
 def fixture_names():
@@ -166,8 +178,12 @@ def fixture_names():
 class FixtureHub:
     """A ``view`` from a fixture file, with deterministic history (tests and screenshots only)."""
 
-    def __init__(self, name, now=None, deny_history=(), throttle=()):
+    def __init__(self, name, now=None, deny_history=(), throttle=(), interim=False, budget=None):
         self.name = name
+        #: Act like the SDK 0.66 path: no access flag in the view, so the guard probes history inside the
+        #: budget (tests and the round-3 browser regression).
+        self.interim = bool(interim)
+        self.budget = budget or FIXTURE_BUDGET
         #: Sensors the "hub" answers ``rate_limited`` for (the chart's "Try again" state; tests and shots).
         self.throttle = frozenset(throttle or ())
         #: Keys whose history the hub refuses (the history grant or the sharing was revoked; tests and shots).
@@ -213,8 +229,10 @@ class FixtureHub:
             for ctl in (a.get("controls") or {}).values():
                 if ctl.get("next_allowed_at"):
                     ctl["next_allowed_at"] = t(ctl["next_allowed_at"])
-            if a["key"] in self.deny_history:
-                a["history_access"] = False
+            if self.interim:
+                a.pop("history_access", None)  # 0.66's state has no access flag
+            else:  # the view projection's per-appliance flag (M8a-1)
+                a["history_access"] = a["key"] not in self.deny_history and a.get("history_access", True) is not False
             apps.append(a)
         hub_incidents = json.loads(json.dumps(self.raw.get("hub_incidents", [])))
         for i in hub_incidents:
@@ -236,8 +254,13 @@ class FixtureHub:
         raise KeyError(key)
 
     def can_history(self, a):
-        """True, False (refused) or None (can't tell now): the rev poll's history check."""
-        return a["key"] not in self.deny_history and a.get("history_access", True)
+        """The interim probe (as :meth:`LiveHub.can_history`): one budget token, then True or False; None when
+        the budget is spent. Only reached when the view has no access flag."""
+        try:
+            self.budget.take(0)
+        except Throttled:
+            return None
+        return a["key"] not in self.deny_history
 
     def _gaps(self, a):
         return [(_parse_time(g[0], self.now), _parse_time(g[1], self.now)) for g in (a.get("history") or {}).get("gaps", ())]
@@ -500,5 +523,6 @@ def for_request(request=None):
         except Exception:  # noqa: BLE001
             name = None
     if name:
-        return FixtureHub(name, now=now, deny_history=deny, throttle=throttle)
+        return FixtureHub(name, now=now, deny_history=deny, throttle=throttle,
+                          interim=bool(getattr(request, "bdh_interim", False)))
     return LiveHub(now=now)

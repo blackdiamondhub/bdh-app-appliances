@@ -73,6 +73,7 @@ a.ha-card:hover, a.ha-card:focus-visible { border-color: var(--accent2); }
 .ha-spark svg { width: calc(100% - 44px); height: 46px; display: block; }
 .ha-spark path { fill: none; stroke: var(--accent); stroke-width: 2.5; }
 .ha-spark span { position: absolute; right: 0; top: 12px; color: var(--dim); font-size: 15px; }
+.ha-spark .ha-spark-msg { position: static; display: block; line-height: 46px; color: var(--muted); font-size: 16px; }
 .ha-staleword { display: inline-flex; gap: 8px; align-items: center; color: var(--amber-text); }
 .ha-warnword { color: var(--check); display: inline-flex; gap: 6px; align-items: center; font-weight: 500; }
 
@@ -216,7 +217,7 @@ body.ha-body.theme-night .ha-override .ha-primary { background: var(--accent2); 
 .ha-chart .bt { fill: #0b1422; }
 .ha-chart .bt.dk { fill: #dbe4f0; }
 .ha-chart .bt.gp { fill: var(--muted); }
-.ha-chart .bgapbk { fill: var(--card); }
+.ha-chart .bt.bu { fill: var(--muted); }
 .ha-chart .bt.cur { font-weight: 700; }
 /* An empty chart is one row: "Efficiency · No data in the last 24 hours" (ux finding 6). */
 .ha-chart-empty .ha-readout, .ha-chart-empty .ha-svg { display: none; }

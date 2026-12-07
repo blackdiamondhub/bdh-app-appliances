@@ -358,11 +358,68 @@
     $$("[" + attr + "]").forEach(function (el) { var k = el.getAttribute(attr); if (k && !seen[k]) { seen[k] = 1; out.push(k); } });
     return out;
   }
+  /* Every key the page shows has a last-verified time (review round 3). Only an explicit true from the hub
+     verifies it; false drops it; null ("not checked this time") verifies nothing. A key not verified within
+     the deadline is cleared as if denied, showing "Couldn't load just now" until a check passes (then the page
+     reloads to redraw it). History is asked about oldest-verified first, so a short budget goes round-robin. */
+  var verifiedAt = {}, stale = {};
+  function deadline() { return +(main.getAttribute("data-guard-deadline") || 30000); }
+  function stamp(kind, key, t) { verifiedAt[kind + key] = t; }
+  (function () {
+    var t = Date.now();
+    registered("data-guard-read").forEach(function (k) { stamp("r:", k, t); });
+    registered("data-guard-history").forEach(function (k) { stamp("h:", k, t); });
+  })();
+  function oldestFirst(kind, keys) {
+    return keys.map(function (k, i) { return [verifiedAt[kind + k] || 0, i, k]; })
+      .sort(function (x, y) { return x[0] - y[0] || x[1] - y[1]; }).map(function (x) { return x[2]; });
+  }
   function guardQuery() {
-    var q = [], reads = registered("data-guard-read"), hist = registered("data-guard-history");
+    var q = [], reads = registered("data-guard-read"), hist = oldestFirst("h:", registered("data-guard-history"));
     if (reads.length) q.push("keys=" + reads.map(encodeURIComponent).join(","));
     if (hist.length) q.push("h=" + hist.map(encodeURIComponent).join(","));
     return q.length ? "?" + q.join("&") : "";
+  }
+  var CANT = "Couldn't load just now.";
+  function checkingLine() {
+    return '<p class="ha-empty-line ha-checking-line" role="status">' + CANT +
+      ' <button type="button" class="ha-btn ha-btn-ghost ha-retry" data-ha-retry>Try again</button></p>';
+  }
+  /* Not verified in time: the data goes (the element stays registered, so the guard keeps asking). */
+  function unverified(kind, key) {
+    if (stale[kind + key]) return;
+    stale[kind + key] = true;
+    if (kind === "h:") {
+      lastAsk = "";
+      $$(sel("data-guard-history", key)).forEach(function (el) {
+        if (el.classList.contains("ha-history")) {
+          chartUrl = null; clearTimeout(chartTimer);
+          $$(".ha-chartbox, .ha-chips, .ha-noaccess-line", el).forEach(function (n) { n.parentNode.removeChild(n); });
+          if (!$(".ha-checking-line", el)) el.insertAdjacentHTML("beforeend", checkingLine());
+        } else {
+          el.innerHTML = '<span class="ha-spark-msg" role="status">' + CANT + "</span>"; el.classList.add("ha-spark-checking");
+        }
+      });
+      return;
+    }
+    $$(sel("data-guard-read", key)).forEach(function (el) {
+      staged = false; sheetOpen = false;
+      if (el === main) {
+        chartUrl = null; clearTimeout(chartTimer);
+        main.innerHTML = '<section class="ha-down" role="status"><p class="ha-empty-big">' + CANT + "</p>" +
+          '<p class="ha-muted">This page keeps trying by itself.</p>' +
+          '<button type="button" class="ha-btn" data-ha-retry>Try now</button></section>';
+      } else {
+        el.innerHTML = '<p class="ha-empty-line ha-checking-line" role="status">' + CANT + "</p>";
+        el.removeAttribute("href");
+      }
+    });
+  }
+  function sweep() {
+    if (denied) return;
+    var now = Date.now(), limit = deadline();
+    registered("data-guard-read").forEach(function (k) { if (now - (verifiedAt["r:" + k] || 0) > limit) unverified("r:", k); });
+    registered("data-guard-history").forEach(function (k) { if (now - (verifiedAt["h:" + k] || 0) > limit) unverified("h:", k); });
   }
   function dropRead(key) {
     $$(sel("data-guard-read", key)).forEach(function (el) {
@@ -372,19 +429,26 @@
   function dropHistory(key) {
     lastAsk = "";
     $$(sel("data-guard-history", key)).forEach(function (el) {
-      if (el.classList.contains("ha-history")) denyHistory(el); else if (el.parentNode) el.parentNode.removeChild(el);
+      if (el.classList.contains("ha-history")) {
+        $$(".ha-checking-line", el).forEach(function (n) { n.parentNode.removeChild(n); });
+        denyHistory(el);
+      } else if (el.parentNode) el.parentNode.removeChild(el);
     });
   }
-  /* What the guard does with an answer. Denials first, before anything can defer them. */
+  /* What the guard does with an answer. Denials first, before anything can defer them; then the stamps. */
   function guardApply(j) {
     if (main.hasAttribute("data-guard-admin") && j.role && j.role !== "admin") { denyAll(true); return; }
-    var acc = j.access || {};
+    var acc = j.access || {}, now = Date.now(), back = false;
     Object.keys(acc).forEach(function (k) {
       if (denied) return;
-      if (acc[k].read === false) dropRead(k);
-      else if (acc[k].history === false) dropHistory(k);
+      if (acc[k].read === false) { dropRead(k); return; }
+      if (acc[k].history === false) dropHistory(k);
+      if (acc[k].read === true) { stamp("r:", k, now); if (stale["r:" + k]) back = true; }
+      if (acc[k].history === true) { stamp("h:", k, now); if (stale["h:" + k]) back = true; }
     });
+    if (back && !denied) window.location.reload();  /* verified again: redraw it from the server */
   }
+  window.haGuard = { verifiedAt: verifiedAt, stale: stale };  /* read by the browser checks */
   function guardPoll() {
     if (!revUrl || denied) return Promise.resolve(null);
     return fetch(revUrl + guardQuery(), { credentials: "same-origin" }).then(function (r) {
@@ -399,6 +463,7 @@
   function poll() {
     if (document.hidden) return Promise.resolve(null);
     return guardPoll().then(function (j) {
+      sweep();  /* whatever the answer (or none): anything not verified in time goes */
       if (!j) return null;
       if (main.hasAttribute("data-down")) { if (j.rev !== null && !j.unreachable) window.location.reload(); return j; }
       if (String(j.rev) === String(rev) && (!j.role || j.role === pageRole)) return j;

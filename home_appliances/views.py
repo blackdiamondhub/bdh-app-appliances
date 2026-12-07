@@ -202,44 +202,55 @@ def chart(request, key):
     return JsonResponse(body)
 
 
-#: The most appliance keys one guard poll may ask about (an overview's cards); more is a bad request.
-MAX_GUARD_KEYS = 40
+#: The most appliance keys one guard poll answers. Keys past it are answered ``None`` ("not verified"), which
+#: the page treats like every unverified key: cleared once its last check is older than the deadline. Never a
+#: silent pass.
+MAX_GUARD_KEYS = 200
 
 
 def _keys(request, name):
     raw = request.GET.get(name, "")
-    keys = list(dict.fromkeys(k for k in raw.split(",") if k))
-    return keys[:MAX_GUARD_KEYS]
+    return list(dict.fromkeys(k for k in raw.split(",") if k))
 
 
 @require_GET
 def rev(request):
-    """The page guard's poll (app.js ``guard``; ux §3.1, review round 2): the view's revision, the visitor's
-    role now, and the access of everything the page has on screen, so a denial drops that data at once
-    (never deferred, even mid-interaction):
+    """The page guard's poll (app.js ``guard``; ux §3.1, reviews round 2 and 3): the view's revision, the
+    visitor's role now, and the access of everything the page has on screen, so a denial drops that data at
+    once (never deferred, even mid-interaction):
 
     - ``role``: the hub's role for this visitor now. A page with admin data drops it all when it reads
       ``guest`` (signed out).
-    - ``keys=a,b``: ``access[key].read`` is False once that appliance left this visitor's view (sharing or
-      the app's read grant revoked).
-    - ``h=a,b``: ``access[key].history`` is False once the hub refuses that appliance's history. Every
-      registered history is checked, on screen or not (a phone's hidden History tab, a card's sparkline).
-      ``None`` means "can't tell right now", never a denial.
+    - ``keys=a,b``: ``access[key].read`` is False once that appliance left this visitor's view.
+    - ``h=a,b``: ``access[key].history``, False once the hub refuses that appliance's history.
+
+    An access check never spends the data budget: history access comes from the view's own per-appliance flag
+    (one view call answers every key; :func:`hubdata.history_access`). Only the interim SDK 0.66 path, which
+    has no flag, probes, and it probes in the order the page asks (oldest-verified first), stopping when the
+    budget is spent. Anything not checked is ``None``, which the page never counts as a pass.
     """
     role = _role(request)
     hub, view = _view(request, role)
     if view is None:
         return JsonResponse({"rev": None, "unreachable": True, "role": role})
     body = {"rev": view.get("rev"), "unreachable": bool(view.get("unreachable")), "role": role, "access": {}}
-    for key in _keys(request, "keys"):
-        body["access"].setdefault(key, {})["read"] = present.find(view, key) is not None
-    for key in _keys(request, "h"):
-        a = present.find(view, key)
+    for i, key in enumerate(_keys(request, "keys")):
+        body["access"].setdefault(key, {})["read"] = (present.find(view, key) is not None) if i < MAX_GUARD_KEYS else None
+    probing = True
+    for i, key in enumerate(_keys(request, "h")):
         entry = body["access"].setdefault(key, {})
+        if i >= MAX_GUARD_KEYS:
+            entry.setdefault("history", None)
+            continue
+        a = present.find(view, key)
         if a is None:
             entry.update(read=False, history=False)
-        else:
-            entry["history"] = False if a.get("history_access") is False else hub.can_history(a)
+            continue
+        flag = hubdata.history_access(a)
+        if flag is None and probing:
+            flag = hub.can_history(a)
+            probing = flag is not None  # the budget ran out: the rest wait for the next poll
+        entry["history"] = flag
     return JsonResponse(body)
 
 

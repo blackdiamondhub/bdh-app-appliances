@@ -10,6 +10,7 @@ import pathlib
 import re
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 from bdh_sdk import ADMIN, GUEST
@@ -392,6 +393,56 @@ class Pages(SimpleTestCase):
         # Sharing revoked or never there: the appliance left the guest's view.
         self.assertEqual(rev("sp_like", GUEST, "rheem-wh", "rheem-wh")["access"],
                          {"rheem-wh": {"read": False, "history": False}})
+
+    # -- review round 3: an access check never spends the data budget, and unchecked is never a pass ------
+    def guard_rev(self, fixture, h, *, deny=(), interim=False, budget=None, keys=""):
+        request = self.factory.get("/", {k: v for k, v in (("keys", keys), ("h", h)) if v})
+        request.user = ADMIN_USER
+        request.bdh_fixture, request.bdh_now, request.bdh_deny_history = fixture, NOW, frozenset(deny)
+        request.bdh_interim = interim
+        with mock.patch.object(hubdata, "FIXTURE_BUDGET", budget or hubdata.HistoryBudget()):
+            return json.loads(views.rev(request).content)["access"]
+
+    def test_history_access_comes_from_the_view_and_spends_no_budget(self):
+        keys = [f"hp-{i}" for i in range(1, 9)]
+        spent = mock.Mock(side_effect=AssertionError("an access check spent a history token"))
+        budget = mock.Mock(take=spent)
+        acc = self.guard_rev("many_cards", ",".join(keys), deny=["hp-8"], budget=budget)
+        self.assertEqual({k: acc[k]["history"] for k in keys}, {k: k != "hp-8" for k in keys},
+                         "every key answered from the one view, the last as surely as the first")
+        spent.assert_not_called()
+
+    def test_interim_probe_is_round_robin_and_unchecked_is_null_never_true(self):
+        """SDK 0.66 (no flag): the probe spends the budget in the page's order and stops when it's gone. The
+        keys it didn't reach are None, and a revoked key late in the list is refused once the page asks for
+        it first (oldest-verified first), however much the earlier keys keep using."""
+        clock = FakeClock()
+        budget = hubdata.HistoryBudget(clock=clock, sleep=clock.sleep)
+        keys = [f"hp-{i}" for i in range(1, 9)]
+        first = self.guard_rev("many_cards", ",".join(keys), deny=["hp-7"], interim=True, budget=budget)
+        self.assertEqual([first[k]["history"] for k in keys], [True] * 5 + [None] * 3)
+        clock.sleep(5)
+        again = self.guard_rev("many_cards", ",".join(keys[5:] + keys[:5]), deny=["hp-7"], interim=True, budget=budget)
+        self.assertEqual([again[k]["history"] for k in keys[5:]], [True, False, True])
+        self.assertTrue(all(again[k]["history"] in (True, None) for k in keys[:5]))
+
+    def test_keys_past_the_limit_are_unverified_not_skipped(self):
+        many = [f"x{i}" for i in range(views.MAX_GUARD_KEYS + 3)] + ["hp-1"]
+        acc = self.guard_rev("many_cards", ",".join(many), keys=",".join(many))
+        self.assertIsNone(acc["hp-1"]["read"])
+        self.assertIsNone(acc["hp-1"]["history"])
+        self.assertEqual(len(acc), len(many), "every key the page registered gets an answer")
+
+    def test_page_js_counts_only_true_as_verified_and_clears_at_the_deadline(self):
+        js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
+        apply_ = js[js.index("function guardApply(j)"):js.index("window.haGuard")]
+        self.assertIn('acc[k].read === true) { stamp("r:"', apply_)
+        self.assertIn('acc[k].history === true) { stamp("h:"', apply_)
+        self.assertEqual(apply_.count("stamp("), 2, "nothing but an explicit true stamps a key")
+        poll = js[js.index("function poll()"):js.index("function schedule()")]
+        self.assertLess(poll.index("sweep()"), poll.index("if (!j) return null"),
+                        "the deadline sweep runs even when the poll got no answer")
+        self.assertIn('oldestFirst("h:"', js[js.index("function guardQuery()"):js.index("var CANT")])
 
     def test_page_js_drops_data_on_denial_and_never_defers_it(self):
         """The browser behaviour is proven by tools/shots/browser_checks.py on builder; this pins the contract
@@ -892,10 +943,12 @@ class Charts(SimpleTestCase):
                 out = charts.render(hub, a, view, "tank", "24h", width, phone)
                 svg = out["svg"]
                 x1 = float(re.search(r'data-x1="([\d.]+)"', svg).group(1))
-                cur = re.search(r'<text class="bt cur[^"]*" x="([\d.]+)"[^>]*text-anchor="end"[^>]*>([^<]+)<', svg)
+                # The last 40 minutes are too short for "Electric" at these widths: it goes under the band, at
+                # the plot's right edge (ux §4), rather than over it.
+                cur = re.search(r'<text class="bt bu" x="([\d.]+)"[^>]*text-anchor="end"[^>]*>([^<]+)<', svg)
                 self.assertIsNotNone(cur, "the current mode is labelled")
                 self.assertEqual(cur.group(2), "Electric")
-                self.assertAlmostEqual(float(cur.group(1)), x1 - 6, places=0)
+                self.assertAlmostEqual(float(cur.group(1)), x1, places=0)
 
         class Hub:
             def series(self, key, sensor, since, until, step):
@@ -1155,6 +1208,45 @@ class GenericContracts(SimpleTestCase):
                           ("turbo_boost", labels.words("turbo_boost"), "", True), ("vac", "Away", "", False)])
         # No declared list: the contract's own enum (water_heater/1 names the five modes).
         self.assertEqual([o["value"] for o in present.mode_options("water_heater/1", {}, None)], list(labels.MODE_ORDER))
+
+    def test_two_connector_modes_get_two_colours(self):
+        hub = hubdata.FixtureHub("two_custom_modes", now=NOW)
+        a = present.find(hub.view(ADMIN), "tankco-wh")
+        segs = hub.segments("tankco-wh", "mode_setting", NOW - timedelta(days=1), NOW)
+        pal = charts.band_palette(a, "mode_setting", segs)
+        self.assertNotEqual(pal["boost"], pal["holiday"])
+        self.assertEqual(len(set(pal.values())), len(pal), f"two values share a colour: {pal}")
+        self.assertIn(pal["boost"], labels.BAND_FALLBACK)
+        self.assertEqual(pal["electric"], labels.BAND_COLOURS["electric"])
+        self.assertEqual(pal["boost"], labels.BAND_FALLBACK[0], "the declared order picks the colours")
+        svg = "".join(o.get("svg") or "" for o in charts.render_all(hub, a, hub.view(ADMIN), "24h", 1600))
+        for c in (pal["boost"], pal["holiday"]):
+            self.assertIn(f'fill="{c}"', svg)
+
+    def test_a_short_last_segment_never_paints_over_the_band(self):
+        """At phone width, the current value's word goes under the band when its segment is too short for it,
+        so an older segment that ends within the word's width (the Boost hour) is still drawn and visible."""
+        since = NOW - timedelta(days=1)
+        t = lambda h: (NOW - timedelta(hours=h)).timestamp()  # noqa: E731
+        f = {"x0": 50, "x1": 382}
+        segs = [[since.timestamp(), t(5), "electric"], [t(5), t(4), "boost"], [t(4), NOW.timestamp(), "electric"]]
+        a = hubdata.FixtureHub("other_vendor_heater", now=NOW).view(ADMIN)["appliances"][0]
+        svg, extra = charts._band_svg(segs, since, NOW, f, 300, 26, "mode_setting", True, a)
+        rects = re.findall(r'<rect x="([\d.]+)" y="300" width="([\d.]+)"', svg)
+        self.assertEqual(len(rects), 3, f"one rect per segment and no tag over them: {rects}")
+        bx, bw = map(float, rects[1])
+        self.assertGreater(bw, 5, "the Boost hour is drawn")
+        self.assertTrue(all(float(x) + float(w) <= bx + 0.2 or float(x) >= bx + bw - 0.2
+                            for x, w in (rects[0], rects[2])), "nothing else covers the Boost hour")
+        self.assertEqual(extra, charts.UNDER_H)
+        under = re.search(r'<text class="bt bu" x="([\d.]+)" y="([\d.]+)"[^>]*>Electric<', svg)
+        self.assertIsNotNone(under, "the word goes under the band")
+        self.assertGreater(float(under.group(2)), 300 + 26)
+        self.assertAlmostEqual(float(under.group(1)), f["x1"])
+        # Wide enough for its word: on the band as before, no extra height.
+        svg, extra = charts._band_svg(segs, since, NOW, {"x0": 62, "x1": 1600}, 300, 30, "mode_setting", False, a)
+        self.assertEqual(extra, 0)
+        self.assertNotIn("bt bu", svg)
 
     def test_mode_words_are_generic(self):
         self.assertEqual(labels.MODE_WORDS["eco"], "Eco")

@@ -208,18 +208,50 @@ def _frame(width, height, phone):
     return {"x0": x0, "x1": x1, "top": top, "axis_font": axis_font, "label_font": label_font}
 
 
-def _band_colour(v):
+def band_palette(a, sensor, segments=()):
+    """``{value: colour}`` for one chart's band (ux §4, principle 0.6): known values keep their own colour; every
+    other value takes the next of :data:`labels.BAND_FALLBACK` not already used, in the order the device
+    declares its modes (then any value only the history has, oldest first), so no two values in one chart
+    share a colour while the fallback set lasts."""
+    seen = []
+    if sensor in ("mode_setting", "mode"):
+        ctl = ((a or {}).get("controls") or {}).get("mode") or {}
+        seen += present.enum_values(present._base_type(a or {}), "mode", ctl)
+    seen += [v for _t0, _t1, v in segments or () if v is not None]
+    out, used, unknown = {}, set(), []
+    for v in dict.fromkeys(x for x in seen if not isinstance(x, bool) and isinstance(x, (str, int))):
+        if v == "off" or v in labels.BAND_COLOURS:
+            out[v] = "#3a4a66" if v == "off" else labels.BAND_COLOURS[v]
+            used.add(out[v])
+        else:
+            unknown.append(v)
+    free = [c for c in labels.BAND_FALLBACK if c not in used] or list(labels.BAND_FALLBACK)
+    for i, v in enumerate(unknown):
+        out[v] = free[i % len(free)]
+    return out
+
+
+def _band_colour(v, palette=None):
     """``(fill, dark)``: the segment's colour and whether its text needs the light ink."""
     if isinstance(v, bool):
         return ("#f2c46d", False) if v else ("#3a4a66", True)
     if v == "off":
         return "#3a4a66", True
-    return labels.BAND_COLOURS.get(v, "#7cc4ff"), False
+    if palette and v in palette:
+        return palette[v], False
+    return labels.BAND_COLOURS.get(v, labels.BAND_FALLBACK[0]), False
+
+
+#: The current value's word under the band (when its segment is too short for it): size and the height it adds.
+UNDER_SIZE, UNDER_H = 13, 18
 
 
 def _band_svg(segments, since, until, f, y, h, sensor, phone, a=None):
-    """The band under the axis. Gaps say "No data"; the current value is labelled at the band's right end
-    (like the lines' end labels), on a tag of its own colour when its segment is too short for the word."""
+    """``(svg, extra height)``: the band under the axis. Gaps say "No data"; the current value is labelled at
+    the band's right end (like the lines' end labels). When its segment is too short for the word, the word
+    goes under the band, right-aligned at the plot's edge, and the chart grows by :data:`UNDER_H`: nothing
+    is ever painted over the band (an older short segment, a Boost hour, stays visible)."""
+    palette = band_palette(a, sensor, segments)
     span = (until - since).total_seconds()
     pw = f["x1"] - f["x0"]
     size = 13 if phone else 14
@@ -235,32 +267,31 @@ def _band_svg(segments, since, until, f, y, h, sensor, phone, a=None):
             out.append(f'<rect class="bgap" x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}"/>')
             words.append((x, w, "No data", "gp"))
             continue
-        colour, dark = _band_colour(v)
+        colour, dark = _band_colour(v, palette)
         out.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}" fill="{colour}"/>')
         words.append((x, w, _band_word(sensor, v, a), "dk" if dark else ""))
     # The current value: the last segment, if it reaches the end of the range.
-    tag_left = f["x1"] + 1
+    tag_left, extra = f["x1"] + 1, 0
     if items and items[-1][0] + items[-1][1] >= f["x1"] - 1:
         x, w, v = items[-1]
         word, ink = words[-1][2], words[-1][3]
         if word:
             tw = len(word) * size * 0.58 + 12
-            tag_left = f["x1"] - tw
-            if tw > w:  # the segment is shorter than its word: a tag in its colour, over the older segments
-                fill = "rgba(255, 255, 255, .06)" if v is None else _band_colour(v)[0]
-                cls = ' class="bgap"' if v is None else f' fill="{fill}"'
-                out.append(f'<rect{cls} x="{tag_left:.1f}" y="{y}" width="{tw:.1f}" height="{h}"/>')
-                if v is None:  # a gap tag sits on a solid backing so the older colour doesn't show through
-                    out.insert(len(out) - 1, f'<rect class="bgapbk" x="{tag_left:.1f}" y="{y}" width="{tw:.1f}" height="{h}"/>')
-            out.append(f'<text class="bt cur{" " + ink if ink else ""}" x="{f["x1"] - 6:.1f}" '
-                       f'y="{y + h / 2 + size * 0.36:.1f}" text-anchor="end" font-size="{size}">{escape(word)}</text>')
+            if tw > w:  # too short for its word: the word goes under the band, never over it
+                extra = UNDER_H
+                out.append(f'<text class="bt bu" x="{f["x1"]:.1f}" y="{y + h + UNDER_SIZE + 2:.1f}" '
+                           f'text-anchor="end" font-size="{UNDER_SIZE}">{escape(word)}</text>')
+            else:
+                tag_left = f["x1"] - tw
+                out.append(f'<text class="bt cur{" " + ink if ink else ""}" x="{f["x1"] - 6:.1f}" '
+                           f'y="{y + h / 2 + size * 0.36:.1f}" text-anchor="end" font-size="{size}">{escape(word)}</text>')
         words = words[:-1]
     for x, w, word, ink in words:
         need = len(word) * size * 0.58 + 10
         if word and w > need and x + need < tag_left:
             out.append(f'<text class="bt{" " + ink if ink else ""}" x="{x + 6:.1f}" y="{y + h / 2 + size * 0.36:.1f}" '
                        f'font-size="{size}">{escape(word)}</text>')
-    return "".join(out)
+    return "".join(out), extra
 
 
 def _band_word(sensor, v, a=None):
@@ -571,7 +602,9 @@ def _render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None
     if band:
         segs = hub.segments(a["key"], band, since, until) if _reported(a, [band]) else [
             [since.timestamp(), until.timestamp(), None]]
-        parts.append(_band_svg(segs, since, until, f, band_y, band_h, band, phone, a))
+        band_svg, extra = _band_svg(segs, since, until, f, band_y, band_h, band, phone, a)
+        parts.append(band_svg)
+        height += extra
         aria += f", with {_band_title(band).lower()} below"
     parts.append(f'<line class="xh" x1="0" x2="0" y1="{y_top}" y2="{y_bot}" visibility="hidden"/>')
     svg = (f'<svg class="ha-chart" xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '

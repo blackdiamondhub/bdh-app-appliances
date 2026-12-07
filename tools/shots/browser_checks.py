@@ -198,6 +198,55 @@ def budget(browser):
     return out
 
 
+# -- review round 3: access checks never spend the data budget; unverified is never a pass ------------
+
+DEADLINE_S = 30
+GONE = """k => !document.querySelector('.ha-spark[data-guard-history="' + k + '"] svg')"""
+
+
+def round_robin_revoke(browser):
+    """SDK 0.66 interim path (no projection flag): two overviews of eight cards keep spending the history
+    budget, and a late card's History is revoked. It must clear within the deadline, not stay up forever."""
+    q = "?fx=many_cards&as=admin&interim=1"
+    c = Check(browser, "interim: a revoked late card clears while earlier cards use the budget", WALL, q)
+    other = Check(browser, "(the second page spending the budget)", WALL, q)
+    c.expect(c.page.locator('.ha-spark[data-guard-history="hp-8"] svg').count() == 1, "before: no hp-8 sparkline")
+    c.cookie("shot_deny", "hp-8")
+    other.cookie("shot_deny", "hp-8")
+    try:
+        c.page.wait_for_function(GONE, arg="hp-8", timeout=(DEADLINE_S + 2 * POLL_MS / 1000 + 3) * 1000)
+    except Exception:
+        c.expect(False, "hp-8's sparkline was still drawn past the deadline")
+    kept = c.page.evaluate("""() => ['hp-1','hp-2','hp-3'].filter(
+        k => document.querySelector('.ha-spark[data-guard-history="' + k + '"] svg')).length""")
+    c.expect(kept == 3, f"the unrevoked cards should still show their sparklines, {kept}/3 do")
+    other.close()
+    return c.close()
+
+
+def null_is_never_a_pass(browser):
+    """The hub answers, but never says yes for one key (null, as a throttled probe does): that key's data goes
+    at the deadline, while the keys it does confirm stay."""
+    c = Check(browser, "null history for one key clears it at the deadline", WALL, "?fx=sp_like&as=admin")
+
+    def rewrite(route):
+        body = route.fetch().json()
+        for k, v in (body.get("access") or {}).items():
+            if k == "arctic-hp1" and "history" in v:
+                v["history"] = None
+        route.fulfill(json=body)
+
+    c.page.route(re.compile(r"/api/rev(\?|$)"), rewrite)
+    c.page.evaluate("document.querySelector('main.ha-app').setAttribute('data-guard-deadline', '4000')")
+    c.page.wait_for_timeout(4000 + 2 * POLL_MS + 1000)
+    st = c.page.evaluate("() => window.haGuard.stale")
+    c.expect(st.get("h:arctic-hp1") is True, f"a null answer counted as verified: stale={st}")
+    c.expect(c.page.evaluate(GONE, "arctic-hp1"), "arctic-hp1's sparkline is still drawn")
+    c.expect(not st.get("h:rheem-wh"), f"a confirmed key was cleared too: {st}")
+    c.page.screenshot(path="/out/checking-overview-1920.png", full_page=False)
+    return c.close()
+
+
 def main():
     results = []
     with sync_playwright() as p:
@@ -208,6 +257,7 @@ def main():
                     overview_sparklines(browser), phone_now_then_history(browser)]
         results += admin_pages_sign_out(browser)
         results += budget(browser)
+        results += [round_robin_revoke(browser), null_is_never_a_pass(browser)]
         browser.close()
     for r in results:
         print(("PASS " if r["ok"] else "FAIL ") + r["check"] + ("" if r["ok"] else " :: " + json.dumps(r["failures"])))

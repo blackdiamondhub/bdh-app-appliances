@@ -127,6 +127,9 @@ TYPES = {
 }
 
 #: Colours of state bands under the charts (values, not keys, are shown as words).
+#: Band colours for values the app has no colour for (a connector's own modes), taken in the order the device
+#: declares them, skipping any already used in that chart (ux §4, principle 0.6).
+BAND_FALLBACK = ("#b9a3f5", "#f0a8c8", "#d9c49a", "#a3e0f5")
 BAND_COLOURS = {
     "eco": "#9fd7b4", "heat_pump": "#8fd0c8", "high_demand": "#7cc4ff", "electric": "#f2c46d", "off": "#8796ad",
     True: "#f2c46d", False: "#3a4a66",

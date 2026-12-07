@@ -247,6 +247,16 @@ FIXTURES = {
     # control, even with every control marked for guests (the hub's hard rule for water_heater/1).
     "other_vendor_heater": dict(fx([OTHER_HEATER]), units="imperial"),
     "minimal_heat_pump": fx([MINIMAL_HP]),
+    # Eight heat pumps on one overview: more sparklines than the history budget's burst (review round 3).
+    "many_cards": fx([variant(HP1 if i % 2 else HP2, key=f"hp-{i}", name=f"Heat pump {i}", incidents=[])
+                      for i in range(1, 9)]),
+    # A heater whose connector declares two modes of its own: each band colour differs (ux §4, principle 0.6).
+    "two_custom_modes": dict(fx([variant(OTHER_HEATER, controls=dict(OTHER_HEATER["controls"], mode=dict(
+        OTHER_HEATER["controls"]["mode"], values=OTHER_HEATER["controls"]["mode"]["values"] + [
+            {"id": "holiday", "label": "Holiday", "description": "Keeps the tank warm while you're away."}])),
+        history=dict(OTHER_HEATER["history"], bands={"mode_setting": [
+            ["-31d", "electric"], ["-14h", "holiday"], ["-9h", "electric"], ["-6h", "boost"], ["-4h", "electric"]]}))]),
+        units="imperial"),
     "guest_heater": fx([variant(HEATER, guest_shared=True, controls={
         n: dict(c, guest=True) for n, c in HEATER["controls"].items()}), LIGHTS]),
 }
