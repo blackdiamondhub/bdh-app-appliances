@@ -7,7 +7,7 @@
 {% include "home_appliances/_icons.html" %}
 {% with c=d.card %}
 <main class="ha-app ha-detail" data-tab-sel="{{ tab }}" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}"
-      data-chart-url="{% url 'home_appliances_chart' c.key %}" data-action-url="{% url 'home_appliances_action' %}" data-key="{{ c.key }}">
+      data-chart-url="{% url 'home_appliances_chart' c.key %}" data-action-url="{% url 'home_appliances_action' %}" data-key="{{ c.key }}" data-guard-read="{{ c.key }}"{% if is_admin %} data-guard-admin{% endif %}>
   <h1 class="visually-hidden">{{ c.name }}</h1>
   <a class="ha-back" href="{% url 'home_appliances_index' %}">‹ All appliances</a>
   <div class="ha-dhead">
@@ -58,7 +58,7 @@
 
     <div class="ha-col">
       {% if charts %}
-      <section class="ha-panel ha-history" data-tab="history" aria-label="History">
+      <section class="ha-panel ha-history" data-tab="history" aria-label="History" data-guard-history="{{ c.key }}">
         <div class="ha-hhead">
           <h3>History</h3>
           {% if not history_denied %}<div class="ha-chips" role="radiogroup" aria-label="Range">
@@ -66,7 +66,7 @@
           </div>{% endif %}
         </div>
         {% if history_denied %}
-        <p class="ha-noaccess-line" role="status">{{ no_history }}</p>
+        {% include "home_appliances/_nohistory.html" with nh=no_history %}
         {% else %}
         {% for ch in charts %}
         <figure class="ha-chartbox ha-chart-loading" data-chart="{{ ch.id }}">
@@ -103,6 +103,7 @@
       {% endif %}
     </div>
   </div>
+  {% if charts %}<template id="ha-nohistory">{% include "home_appliances/_nohistory.html" with nh=no_history %}</template>{% endif %}
   {% include "home_appliances/_sheet.html" %}
   <form hidden>{% csrf_token %}</form>
 </main>

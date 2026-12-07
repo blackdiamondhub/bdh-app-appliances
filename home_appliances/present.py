@@ -133,13 +133,22 @@ def setpoint_stops(lo, hi, step, u):
     n = int(round((hi - lo) / step))
     best = {}
     for i in range(n + 1):
-        c = lo + i * step
+        c = round(lo + i * step, 6)
         v, unit = setpoint_parts(c, u)
         exact = c * 9 / 5 + 32 if u.imperial else c
         miss = abs(exact - float(v))
         if v not in best or miss < best[v][0]:
             best[v] = (miss, c, v + unit)
     return sorted([c, text] for _miss, c, text in best.values())
+
+
+def snap_to_stop(value, stops):
+    """The stop a reported set point stands on: the one that reads the same, nearest first. A connector's grid
+    in another unit (whole °F sent as °C) never lands exactly on our floats, and a tap must move from the
+    value on screen to a value that reads differently, never to a neighbour with the same text."""
+    if value is None or not stops:
+        return value
+    return min(stops, key=lambda st: abs(st[0] - value))[0]
 
 
 def value_text(contract, sensor, value, u, tz=None):
@@ -149,6 +158,87 @@ def value_text(contract, sensor, value, u, tz=None):
 
 def _val(a, sensor):
     return ((a.get("values") or {}).get(sensor) or {}).get("value")
+
+
+def has(a, sensor):
+    """Does ``a``'s connector report ``sensor`` at all? An optional sensor it doesn't report hides its own fact,
+    chart line or chart; one it reports with no value yet shows "—"."""
+    return sensor in (a.get("values") or {})
+
+
+def contract_control(contract, name):
+    """The contract's own definition of control ``name`` (``bdh_sdk.appliance_contracts``), or None."""
+    try:
+        from bdh_sdk import appliance_contracts as ac
+    except ImportError:  # pragma: no cover - every supported SDK has it
+        return None
+    c = ac.BASE.get(contract)
+    return c.controls.get(name) if c is not None else None
+
+
+def enum_values(contract, name, ctl):
+    """The values control ``name`` takes on this appliance: what the hub says it declares (``values``),
+    else the contract's list. Never a fixed vendor list."""
+    vals = ctl.get("values")
+    if isinstance(vals, (list, tuple)):
+        return [v["id"] if isinstance(v, dict) else v for v in vals]
+    d = contract_control(contract, name)
+    return list(d.values) if d is not None and isinstance(d.values, (list, tuple)) else []
+
+
+def _connector_words(ctl):
+    """``{value: (label, description)}`` the connector supplied for an enum control: per-value descriptors
+    (``{"id", "label", "description"}``) and/or a ``labels`` map on the control. The connector is the
+    appliance's abstraction layer, so its words win over ours."""
+    out = {}
+    for v in ctl.get("values") or ():
+        if isinstance(v, dict) and v.get("id") is not None:
+            out[v["id"]] = (v.get("label") or "", v.get("description") or "")
+    for v, lbl in (ctl.get("labels") or {}).items():
+        old = out.get(v, ("", ""))
+        if isinstance(lbl, dict):
+            out[v] = (lbl.get("label") or old[0], lbl.get("description") or old[1])
+        else:
+            out[v] = (lbl or old[0], old[1])
+    return out
+
+
+def mode_word(a, value):
+    """One mode in words: the connector's label, else :data:`labels.MODE_WORDS`, else :func:`labels.words`."""
+    if value is None or value == "":
+        return DASH
+    ctl = ((a.get("controls") or {}).get("mode")) or {}
+    return _connector_words(ctl).get(value, ("", ""))[0] or labels.MODE_WORDS.get(value) or labels.words(value)
+
+
+def mode_options(contract, ctl, reported):
+    """The Mode segment's buttons: the declared modes, known ones in :data:`labels.MODE_ORDER` first, then the
+    connector's own (custom) modes in the order it declares them. Each button's words and line are the
+    connector's when it supplies them; else ours for a known mode; else plain words and no line."""
+    declared = enum_values(contract, "mode", ctl)
+    theirs = _connector_words(ctl)
+    order = [v for v in labels.MODE_ORDER if v in declared] + [v for v in declared if v not in labels.MODE_ORDER]
+    hybrid = any(v in labels.HYBRID_MODES for v in order)
+    out = []
+    for v in order:
+        lbl, desc = theirs.get(v, ("", ""))
+        ours = labels.MODE_LINES.get(v, "") if (hybrid or v == "off") else ""
+        out.append({"value": v, "label": lbl or labels.MODE_WORDS.get(v) or labels.words(v),
+                    "line": desc or ours, "reported": v == reported})
+    return out
+
+
+def setpoint_grid(contract, ctl):
+    """``(lo, hi, step)`` in °C for the stepper: the appliance's own grid when the hub sends one, else the
+    contract's range (``min``/``max``) on a 0.5 °C step. Never one vendor's grid."""
+    g = ctl.get("grid")
+    if g:
+        return g["lo"], g["hi"], g["step"]
+    d = contract_control(contract, "setpoint")
+    lo = ctl.get("min", d.min if d is not None and d.min is not None else 40)
+    hi = ctl.get("max", d.max if d is not None and d.max is not None else 70)
+    step = ctl.get("step") or (d.step if d is not None and d.step else 0.5)
+    return lo, hi, step
 
 
 def _base_type(a):
@@ -187,7 +277,7 @@ def maintenance_due(a):
 
 
 def maintenance_headline(a):
-    """"Routine maintenance: clean the air filter." from the first open maintenance item."""
+    """``"Routine maintenance: <the connector's title>."`` from the first open maintenance item."""
     for i in a.get("incidents") or ():
         if i.get("severity") == "maintenance" and i.get("state", "open") == "open":
             what = (i.get("title") or i.get("headline") or "").strip().rstrip(".")
@@ -210,6 +300,8 @@ def big_reading(a, u, tz):
     """``(big value, small words)`` for the card and Now."""
     t = _base_type(a)
     if t == "water_heater/1":
+        if not has(a, "hot_water_pct") and has(a, "upper_tank_temp"):
+            return value_text(t, "upper_tank_temp", _val(a, "upper_tank_temp"), u), "tank"
         pct = _val(a, "hot_water_pct")
         if pct is None:
             return DASH, "hot water"
@@ -248,12 +340,13 @@ def card_facts(a, u, tz):
     t = _base_type(a)
     if t == "water_heater/1":
         mode = _val(a, "mode_setting") or _val(a, "mode")
-        return [_fact("", labels.MODE_WORDS.get(mode, labels.words(mode)) if mode else DASH),
-                _fact("Set to", value_text(t, "setpoint", _val(a, "setpoint"), u))]
+        out = [_fact("", mode_word(a, mode))]
+        if has(a, "setpoint"):
+            out.append(_fact("Set to", value_text(t, "setpoint", _val(a, "setpoint"), u)))
+        return out
     if t == "heat_pump/1":
-        return [_fact("Outdoor", value_text(t, "outdoor_temp", _val(a, "outdoor_temp"), u)),
-                _fact("Power", value_text(t, "power_w", _val(a, "power_w"), u)),
-                _fact("Efficiency", value_text(t, "cop", _val(a, "cop"), u))]
+        return [_fact(lbl, value_text(t, s, _val(a, s), u))
+                for lbl, s in (("Outdoor", "outdoor_temp"), ("Power", "power_w"), ("Efficiency", "cop")) if has(a, s)]
     if t == "pet_feeder/1":
         out = []
         if _val(a, "food_low"):
@@ -269,32 +362,84 @@ def now_facts(a, u, tz):
     t = _base_type(a)
     if t == "water_heater/1":
         mode = _val(a, "mode_setting") or _val(a, "mode")
-        return [_fact("Mode", labels.MODE_WORDS.get(mode, labels.words(mode)) if mode else DASH),
-                _fact("Set to", value_text(t, "setpoint", _val(a, "setpoint"), u)),
-                _fact("Tank", value_text(t, "upper_tank_temp", _val(a, "upper_tank_temp"), u)),
-                _fact("Vacation", value_text(t, "vacation_on", _val(a, "vacation_on"), u))]
+        out = [_fact("Mode", mode_word(a, mode))]
+        tank_is_big = not has(a, "hot_water_pct")  # big_reading already shows the tank
+        for lbl, s in (("Set to", "setpoint"), ("Tank", "upper_tank_temp"), ("Vacation", "vacation_on")):
+            if has(a, s) and not (s == "upper_tank_temp" and tank_is_big):
+                out.append(_fact(lbl, value_text(t, s, _val(a, s), u)))
+        return out
     if t == "heat_pump/1":
         rows = [("Water out", "outlet_temp"), ("Water in", "inlet_temp"), ("Tank", "tank_temp"),
                 ("Outdoor", "outdoor_temp"), ("Flow", "flow_lpm"), ("Power", "power_w"), ("Heat out", "heat_out_w"),
                 ("Efficiency", "cop")]
-        return [_fact(lbl, value_text(t, s, _val(a, s), u)) for lbl, s in rows]
+        return [_fact(lbl, value_text(t, s, _val(a, s), u)) for lbl, s in rows if has(a, s)]
     if t == "lights/1":
         return []  # on/off and the level are the big reading; no Brightness cell under it (ux finding 15)
     if t == "pet_feeder/1":
         # Last fed and portions are the big reading; Food is the one fact that isn't (ux finding 14).
-        out = [_fact("Food", "Low" if _val(a, "food_low") else ("OK" if _val(a, "food_low") is False else DASH),
-                     warn=bool(_val(a, "food_low")))]
+        out = []
+        if has(a, "food_low"):
+            out.append(_fact("Food", "Low" if _val(a, "food_low") else ("OK" if _val(a, "food_low") is False else DASH),
+                             warn=bool(_val(a, "food_low"))))
         if _val(a, "feeding"):
             out.append(_fact("", "Feeding now"))
         return out
     return []
 
 
+#: An extension sensor's declared unit -> how it is shown. Convertible units go through the hub's units
+#: (``bdh_sdk.units``); anything else is shown with the connector's own unit.
+UNIT_KIND = {"°C": "temp", "K": "delta", "%": "pct", "W": "power"}
+
+
+def sensor_def(a, sensor):
+    """``{"kind", "unit", "label"}`` the connector declared for ``sensor`` (the hub projects an extension
+    contract's sensors as ``sensor_defs``), or ``{}`` for a base sensor."""
+    return (a.get("sensor_defs") or {}).get(sensor) or {}
+
+
+def _ext_parts(d, value, u):
+    if value is None or value == "":
+        return DASH, ""
+    if isinstance(value, bool):
+        return ("On" if value else "Off"), ""
+    if isinstance(value, str):
+        return labels.words(value), ""
+    if not isinstance(value, (int, float)):
+        return DASH, ""
+    unit = d.get("unit") or ""
+    kind = UNIT_KIND.get(unit)
+    if kind == "temp":
+        return _num(u.t(value)), u.temp_unit  # whole degrees, like the contract's own temperatures
+    if kind == "delta":
+        return _num(value * 1.8 if u.imperial else value), ("°F" if u.imperial else "K")
+    if kind == "pct":
+        return _num(value), "%"
+    if kind == "power":
+        return (_num(value / 1000.0, 1), " kW") if abs(value) >= 1000 else (_num(value), " W")
+    return _num(value, 1 if abs(value) < 10 and value != int(value) else 0), (f" {unit}" if unit else "")
+
+
+def reading_label(a, sensor):
+    """Words for any reading ``a`` reports: ours for a base sensor; for an extension sensor the connector's
+    label, else its name in words without the owner prefix (``acme_days_left`` -> "Days left")."""
+    t = _base_type(a)
+    d = sensor_def(a, sensor)
+    if d.get("label"):
+        return d["label"]
+    if sensor in labels.SENSOR_KIND or any(sensor in tbl for tbl in labels.SENSOR_LABELS.values()):
+        return labels.label(t, sensor)
+    owner = (a.get("type") or "").split(".", 1)[0] if "." in (a.get("type") or "") else ""
+    name = sensor[len(owner) + 1:] if owner and sensor.startswith(owner + "_") else sensor
+    return labels.words(name)
+
+
 def readings(a, u, tz, now):
-    """Admin "All readings": every reported sensor in words, with its age."""
+    """Admin "All readings": every reported sensor in words, with its age, the connector's extension
+    sensors included (its label and unit, converted to the hub's units where the unit allows)."""
     t = _base_type(a)
     out = []
-    for sensor, v in sorted((a.get("values") or {}).items(), key=lambda kv: labels.label(t, kv[0])):
+    for sensor, v in sorted((a.get("values") or {}).items(), key=lambda kv: reading_label(a, kv[0])):
         if sensor == "online":
             continue
         at = v.get("at")
@@ -302,8 +447,17 @@ def readings(a, u, tz, now):
         if at is not None:
             s = max(0, int((now - at).total_seconds()))
             age = f"{s} s" if s < 90 else (f"{s // 60} min" if s < 5400 else f"{s // 3600} h")
-        val = v.get("label_value") or value_text(t, sensor, v.get("value"), u, tz)
-        out.append({"label": v.get("label") or labels.label(t, sensor), "value": val, "age": age})
+        d = sensor_def(a, sensor)
+        if v.get("label_value"):
+            val = v["label_value"]
+        elif sensor in ("mode", "mode_setting"):
+            val = mode_word(a, v.get("value"))
+        elif d:
+            p, unit = _ext_parts(d, v.get("value"), u)
+            val = p if p == DASH else f"{p}{unit}"
+        else:
+            val = value_text(t, sensor, v.get("value"), u, tz)
+        out.append({"label": v.get("label") or reading_label(a, sensor), "value": val, "age": age})
     return out
 
 
@@ -322,6 +476,11 @@ def connectors_link(a, text):
 
 
 # -- the card ------------------------------------------------------------------------------------------
+
+#: The card's 24 h sparkline: the first of these the appliance reports a value for (none: no sparkline).
+SPARK_SENSORS = {"water_heater/1": ("hot_water_pct", "upper_tank_temp"),
+                 "heat_pump/1": ("outlet_temp", "supply_temp", "tank_temp")}
+
 
 def card(a, view, u, tz, role):
     t = _base_type(a)
@@ -381,10 +540,8 @@ def card(a, view, u, tz, role):
                                                                                  f"{vendor['title']} ›",
                                                                                  vendor.get("args", ()))}
     if t in ("heat_pump/1", "water_heater/1") and out["show_values"] and not out["stale"]:
-        sensor = "hot_water_pct" if t == "water_heater/1" else ("outlet_temp" if _val(a, "outlet_temp") is not None
-                                                               else "supply_temp")
-        if _val(a, sensor) is not None:
-            out["spark"] = sensor
+        choices = SPARK_SENSORS.get(t, ())
+        out["spark"] = next((s for s in choices if _val(a, s) is not None), None)
     return out
 
 
@@ -602,21 +759,20 @@ def controls(a, view, u, tz, role, unreachable=False):
         mode = _val(a, "mode_setting") or _val(a, "mode")
         if "mode" in ctls:
             c = ctls["mode"]
-            out["rows"].append({
-                "name": "mode", "kind": "segment", "label": "Mode",
-                "options": [{"value": v, "label": labels.MODE_WORDS[v], "line": labels.MODE_LINES[v],
-                             "reported": v == mode} for v in labels.MODE_ORDER],
-                **_limits(c, enabled, role, tz, "mode"),
-            })
+            options = mode_options(t, c, mode)
+            if options:
+                out["rows"].append({"name": "mode", "kind": "segment", "label": "Mode", "options": options,
+                                    **_limits(c, enabled, role, tz, "mode")})
         if "setpoint" in ctls:
             c = ctls["setpoint"]
             sp = _val(a, "setpoint")
-            grid = c.get("grid") or {"lo": 43.5, "hi": 60, "step": 0.5}
+            lo, hi, step = setpoint_grid(t, c)
+            stops = setpoint_stops(lo, hi, step, u)
             out["rows"].append({
                 "name": "setpoint", "kind": "stepper", "label": "Temperature",
-                "value": sp, "text": value_text(t, "setpoint", sp, u), "lo": grid["lo"], "hi": grid["hi"],
-                "step": grid["step"], "imperial": u.imperial, "unit": u.temp_unit,
-                "stops": json.dumps(setpoint_stops(grid["lo"], grid["hi"], grid["step"], u), ensure_ascii=False),
+                "value": snap_to_stop(sp, stops), "text": value_text(t, "setpoint", sp, u), "lo": lo, "hi": hi,
+                "step": step, "imperial": u.imperial, "unit": u.temp_unit,
+                "stops": json.dumps(stops, ensure_ascii=False),
                 "scald": f"Scald risk above {u.temp_text(49)}", "scald_c": 49,
                 **_limits(c, enabled, role, tz, "temperature"),
             })
@@ -625,8 +781,7 @@ def controls(a, view, u, tz, role, unreachable=False):
                                 "on": bool(_val(a, "vacation_on")), "budget": "", "cap": ""})
         o = a.get("override")
         if o and enabled and role == ADMIN:
-            was, now_is = labels.MODE_WORDS.get(o["intent"], labels.words(o["intent"])), labels.MODE_WORDS.get(
-                o["reported"], labels.words(o["reported"]))
+            was, now_is = mode_word(a, o["intent"]), mode_word(a, o["reported"])
             if o.get("control") == "setpoint":
                 was, now_is = value_text(t, "setpoint", o["intent"], u), value_text(t, "setpoint", o["reported"], u)
             out["override"] = {
@@ -695,7 +850,7 @@ def change_rows(a, view, tz, limit=None):
                "brightness_pct": "Brightness", "feed": "Feed"}.get(ctl, "Setting")
         v = r.get("value")
         if ctl == "mode":
-            vt = labels.MODE_WORDS.get(v, labels.words(v))
+            vt = mode_word(a, v)
         elif ctl == "setpoint":
             vt = value_text(t, "setpoint", v, u)
         elif ctl == "brightness_pct":
@@ -724,7 +879,7 @@ def detail(a, view, role):
     out = {
         "card": c, "role": role, "now_facts": now_facts(a, u, tz) if c["show_values"] and a.get("values") else [],
         "incidents": incidents, "controls": controls(a, view, u, tz, role, unreachable),
-        "charts": charts_mod.chart_list(t) if c["show_values"] and a.get("values") else [],
+        "charts": charts_mod.chart_list(a) if c["show_values"] and a.get("values") else [],
         "changes": change_rows(a, view, tz, 3) if role == ADMIN else [],
         "has_more_changes": role == ADMIN and len(a.get("changes") or ()) > 3,
         "about": about(a, view, tz, role) if role == ADMIN else None,

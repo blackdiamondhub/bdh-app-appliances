@@ -416,6 +416,8 @@ class LiveHub:
                 "verdict": verdict, "headline": "Working normally." if verdict == "good" else "",
                 "values": values, "connector": {"state": "bound"}, "controls": {}, "incidents": [],
                 "sensitivity": "normal", "guest_shared": False, "history": {},
+                # An extension contract's own readings: the connector's label/unit (the view op projects them).
+                "sensor_defs": item.get("sensor_defs") or {},
             })
         rev = hashlib.sha256(json.dumps(answer, sort_keys=True, default=str).encode()).hexdigest()[:12]
         return {"rev": rev, "units": hub_units.system(), "tz": tz, "now": self.now, "role": ADMIN,

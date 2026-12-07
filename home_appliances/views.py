@@ -23,7 +23,17 @@ log = logging.getLogger(__name__)
 
 NOT_YET = ("Changes from this app need a hub update that isn't installed yet. "
            "Use Appliances on the hub's menu for now.")
-NO_HISTORY = "History isn't available here anymore."
+#: History refused (ux §3.15): one line in the empty-line style. The page's live denial (app.js denyHistory)
+#: clones the same rendered partial (``_nohistory.html``), so the two can't drift apart.
+NO_HISTORY = {GUEST: "History isn't available here.", ADMIN: "This app can't read history."}
+NO_HISTORY_LINK = "Allow it in Settings → Apps → Appliances ›"
+APP_ID = "home_appliances"
+
+
+def no_history(role):
+    """``{"text", "link"}`` for the refused-history line: admins get the way to allow it."""
+    return {"text": NO_HISTORY[role],
+            "link": present.nav("hub_settings_app", NO_HISTORY_LINK, (APP_ID,)) if role == ADMIN else None}
 
 
 def _role(request):
@@ -98,7 +108,7 @@ def detail(request, key):
     if tab not in ("now", "history", "changes") or (tab == "changes" and role != ADMIN):
         tab = "now"
     ctx.update(d=d, a=a, charts=rendered, range=range_key, tab=tab, history_denied=a.get("history_access") is False,
-               no_history=NO_HISTORY,
+               no_history=no_history(role),
                ranges=[{"key": k, "title": t, "sel": k == range_key} for k, t, _s, _st in present.ranges()])
     return render(request, "home_appliances/detail.html", ctx)
 
@@ -173,7 +183,7 @@ def chart(request, key):
     except ValueError:
         width = 820
     if a.get("history_access") is False:
-        return JsonResponse({"state": "no_access", "error": NO_HISTORY}, status=403)
+        return JsonResponse({"state": "no_access", "error": NO_HISTORY[role]}, status=403)
     try:
         if chart_id:
             outs = [charts.render_one(hub, a, view, chart_id, range_key, width, _phone(request),
@@ -181,7 +191,7 @@ def chart(request, key):
         else:
             outs = charts.render_all(hub, a, view, range_key, width, phone=_phone(request))
     except hubdata.NoAccess:
-        return JsonResponse({"state": "no_access", "error": NO_HISTORY}, status=403)
+        return JsonResponse({"state": "no_access", "error": NO_HISTORY[role]}, status=403)
     except hubdata.HubUnavailable:
         return JsonResponse({"error": "Can't reach the hub right now."}, status=503)
     items = [{"id": o["id"], "svg": o["svg"], "points": o["points"], "empty": o["empty"], "retry": o.get("retry", False),
@@ -192,32 +202,44 @@ def chart(request, key):
     return JsonResponse(body)
 
 
+#: The most appliance keys one guard poll may ask about (an overview's cards); more is a bad request.
+MAX_GUARD_KEYS = 40
+
+
+def _keys(request, name):
+    raw = request.GET.get(name, "")
+    keys = list(dict.fromkeys(k for k in raw.split(",") if k))
+    return keys[:MAX_GUARD_KEYS]
+
+
 @require_GET
 def rev(request):
-    """The view's revision, for the page's poll (5 s while visible; ux §3.1), plus what the page needs to
-    drop data at once when access goes (a denial is never deferred, even mid-interaction):
+    """The page guard's poll (app.js ``guard``; ux §3.1, review round 2): the view's revision, the visitor's
+    role now, and the access of everything the page has on screen, so a denial drops that data at once
+    (never deferred, even mid-interaction):
 
-    - ``role``: the hub's role for this visitor now. A page drawn for an admin drops everything when it
-      reads ``guest`` (signed out).
-    - with ``key``: ``access.read`` is False once that appliance left this visitor's view (sharing or the
-      app's read grant revoked); with ``h=1`` (history on screen) ``access.history`` is False once the hub
-      refuses its history. ``None`` means "can't tell right now", never a denial.
+    - ``role``: the hub's role for this visitor now. A page with admin data drops it all when it reads
+      ``guest`` (signed out).
+    - ``keys=a,b``: ``access[key].read`` is False once that appliance left this visitor's view (sharing or
+      the app's read grant revoked).
+    - ``h=a,b``: ``access[key].history`` is False once the hub refuses that appliance's history. Every
+      registered history is checked, on screen or not (a phone's hidden History tab, a card's sparkline).
+      ``None`` means "can't tell right now", never a denial.
     """
     role = _role(request)
     hub, view = _view(request, role)
     if view is None:
         return JsonResponse({"rev": None, "unreachable": True, "role": role})
-    body = {"rev": view.get("rev"), "unreachable": bool(view.get("unreachable")), "role": role}
-    key = request.GET.get("key")
-    if key:
+    body = {"rev": view.get("rev"), "unreachable": bool(view.get("unreachable")), "role": role, "access": {}}
+    for key in _keys(request, "keys"):
+        body["access"].setdefault(key, {})["read"] = present.find(view, key) is not None
+    for key in _keys(request, "h"):
         a = present.find(view, key)
+        entry = body["access"].setdefault(key, {})
         if a is None:
-            body["access"] = {"read": False, "history": False}
+            entry.update(read=False, history=False)
         else:
-            body["access"] = {"read": True}
-            if request.GET.get("h") == "1":
-                body["access"]["history"] = (False if a.get("history_access") is False
-                                             else hub.can_history(a))
+            entry["history"] = False if a.get("history_access") is False else hub.can_history(a)
     return JsonResponse(body)
 
 

@@ -132,6 +132,48 @@ FEEDER = {
                 "bands": {"food_low": [["-31d", False], ["-20h", True]]}},
 }
 
+# Another vendor's plain electric tank (a made-up brand): two modes, no hot-water estimate, no vacation, and its
+# own set-point grid in whole °F (110-140 °F; the hub sends grids in °C). Proves the pages follow what the
+# appliance declares, never one vendor's model.
+OTHER_HEATER = {
+    "key": "tankco-wh", "type": "tankco.water_heater/1", "extends": "water_heater/1", "name": "Water heater", "verdict": "good", "headline": "Working normally.",
+    "connector": {"state": "bound", "title": "TankCo"}, "source": "cloud", "guest_shared": False,
+    "values": {"online": [True, "-3m"], "mode": ["electric", "-3m"], "mode_setting": ["electric", "-3m"],
+               "upper_tank_temp": [53.9, "-3m"], "setpoint": [54.444444, "-3m"], "element_on": [True, "-3m"],
+               # Its extension contract's own readings (the hub projects their definitions as sensor_defs).
+               "tankco_anode_health_pct": [82, "-3m"], "tankco_inlet_water_temp": [9.5, "-3m"],
+               "tankco_boost_minutes_left": [None, "-3m"]},
+    "sensor_defs": {"tankco_anode_health_pct": {"kind": "num", "unit": "%", "label": "Anode rod"},
+                    "tankco_inlet_water_temp": {"kind": "num", "unit": "°C", "label": "Cold water in"},
+                    "tankco_boost_minutes_left": {"kind": "num", "unit": "min"}},
+    "control_state": "ok",
+    "controls": {
+        # Two of the contract's modes, plus the connector's own Boost with its own words and line.
+        "mode": {"guest": False, "budget": "4 of 4 mode changes left today",
+                 "values": ["electric", "off", {"id": "boost", "label": "Boost",
+                                                "description": "Both elements for an hour, then back to Electric."}]},
+        "setpoint": {"guest": False, "budget": "6 of 6 temperature changes left today",
+                     "grid": {"lo": 43.333333, "hi": 60.0, "step": 0.555556}},
+    },
+    "identity": [
+        {"name": "name", "label": "Name", "value": "Water heater", "source": "connector"},
+        {"name": "model", "label": "Model", "value": "TankCo E40", "source": "device"},
+    ],
+    "changes": [{"at": "-2d", "control": "setpoint", "value": 54.444444, "who": "Stefan", "state": "observed"}],
+    "history": {"gaps": [], "bands": {"mode_setting": [["-31d", "electric"], ["-5h", "boost"], ["-4h", "electric"]]},
+                "series": {"upper_tank_temp": {"amp": 3}}},
+}
+
+# A heat pump whose connector reports only the required readings and the water-out temperature.
+MINIMAL_HP = {
+    "key": "minimal-hp", "type": "heat_pump/1", "name": "Heat pump", "verdict": "good", "headline": "Working normally.",
+    "connector": {"state": "bound", "title": "HeatCo"}, "source": "cloud", "guest_shared": False,
+    "values": {"online": [True, "-1m"], "working_mode": ["heating", "-1m"], "operation": ["heating", "-1m"],
+               "outlet_temp": [41.0, "-1m"]},
+    "identity": [{"name": "name", "label": "Name", "value": "Heat pump", "source": "connector"}],
+    "history": {"gaps": [], "series": {"outlet_temp": {"amp": 2.5}}},
+}
+
 TOP = {"rev": 41, "units": "metric", "tz": "America/Vancouver", "now": NOW, "found": [], "hub_incidents": []}
 
 
@@ -203,6 +245,8 @@ FIXTURES = {
     "imperial": dict(fx([HP1, HEATER, LIGHTS]), units="imperial"),
     # The admin shares the Rheem connector with guests: guests see the heater (and its history) but never get a
     # control, even with every control marked for guests (the hub's hard rule for water_heater/1).
+    "other_vendor_heater": dict(fx([OTHER_HEATER]), units="imperial"),
+    "minimal_heat_pump": fx([MINIMAL_HP]),
     "guest_heater": fx([variant(HEATER, guest_shared=True, controls={
         n: dict(c, guest=True) for n, c in HEATER["controls"].items()}), LIGHTS]),
 }

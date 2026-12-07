@@ -204,7 +204,7 @@ class Pages(SimpleTestCase):
             ("incident_history_only", "arctic-hp1"): ["History is missing for 2 hours", "Acknowledge"],
             ("incident_acked", "arctic-hp2"): ["Acknowledged 9:57 AM by Stefan"],
             ("maintenance_due", "rheem-wh"): ["Maintenance", "Clean the air filter", "Due since Dec 1"],
-            ("override_active", "rheem-wh"): ["Changed at the heater to Electric at 9:47 AM.", "Set back to Energy Saver",
+            ("override_active", "rheem-wh"): ["Changed at the heater to Electric at 9:47 AM.", "Set back to Eco",
                                               "Keep Electric"],
             ("cap_reached", "rheem-wh"): ["Limit reached · next mode change at 1:27 PM"],
             ("control_stopped", "rheem-wh"): ["The Rheem connector isn't running.", "Settings → Apps ›"],
@@ -371,33 +371,127 @@ class Pages(SimpleTestCase):
         one = self.denied(views.chart, "sp_like", ADMIN, "arctic-hp1", deny=["arctic-hp1"], id="water", range="24h")
         self.assertEqual(one.status_code, 403)
         page = self.denied(views.detail, "sp_like", ADMIN, "arctic-hp1", deny=["arctic-hp1"]).content.decode()
-        self.assertIn("History isn't available here anymore.", visible_text(page))
+        self.assertIn("This app can't read history. Allow it in Settings → Apps → Appliances ›", visible_text(page))
         self.assertNotIn("data-chart=", page)
         self.assertNotIn("data-ha-range=", page)  # no range chips for history that isn't there (as the JS denial does)
 
     def test_rev_reports_role_and_access(self):
-        def rev(fixture, role, key=None, deny=(), h="1"):
-            q = {"key": key, "h": h} if key else {}
+        def rev(fixture, role, keys="", h="", deny=()):
+            q = {k: v for k, v in (("keys", keys), ("h", h)) if v}
             return json.loads(self.denied(views.rev, fixture, role, deny=deny, **q).content)
         self.assertEqual(rev("sp_like", ADMIN)["role"], ADMIN)
         self.assertEqual(rev("sp_like", GUEST)["role"], GUEST)
-        self.assertEqual(rev("sp_like", ADMIN, "arctic-hp1")["access"], {"read": True, "history": True})
-        self.assertEqual(rev("sp_like", ADMIN, "arctic-hp1", deny=["arctic-hp1"])["access"]["history"], False)
-        self.assertNotIn("history", rev("sp_like", ADMIN, "arctic-hp1", h="0")["access"], "no history check unless shown")
+        self.assertEqual(rev("sp_like", ADMIN, "arctic-hp1", "arctic-hp1")["access"],
+                         {"arctic-hp1": {"read": True, "history": True}})
+        # Several keys at once (the overview's cards and sparklines), each answered on its own.
+        both = rev("sp_like", ADMIN, "arctic-hp1,rheem-wh", "arctic-hp1,rheem-wh", deny=["rheem-wh"])["access"]
+        self.assertEqual(both, {"arctic-hp1": {"read": True, "history": True},
+                                "rheem-wh": {"read": True, "history": False}})
+        self.assertNotIn("history", rev("sp_like", ADMIN, "arctic-hp1")["access"]["arctic-hp1"],
+                         "no history check for a key that registered no history")
         # Sharing revoked or never there: the appliance left the guest's view.
-        self.assertEqual(rev("sp_like", GUEST, "rheem-wh")["access"], {"read": False, "history": False})
+        self.assertEqual(rev("sp_like", GUEST, "rheem-wh", "rheem-wh")["access"],
+                         {"rheem-wh": {"read": False, "history": False}})
 
     def test_page_js_drops_data_on_denial_and_never_defers_it(self):
         """The browser behaviour is proven by tools/shots/browser_checks.py on builder; this pins the contract
-        the page relies on, so a refactor can't quietly move the denial behind the "busy" deferral."""
+        the page relies on, so a refactor can't quietly move a denial behind the "busy" deferral."""
         js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
+        guard = js[js.index("function guardPoll()"):js.index("function poll()")]
         poll = js[js.index("function poll()"):js.index("function schedule()")]
-        defer = poll.index("if (staged || sheetOpen")
-        for check in ("denyAll(true)", "j.access.read === false", "denyHistory()"):
-            self.assertLess(poll.index(check), defer, f"{check} must run before the busy deferral")
+        self.assertIn("guardApply(j)", guard, "every poll answer goes through the guard first")
+        self.assertLess(poll.index("guardPoll()"), poll.index("if (staged || sheetOpen"))
+        apply = js[js.index("function guardApply(j)"):js.index("function guardPoll()")]
+        for check in ("denyAll(true)", "read === false", "dropHistory(k)"):
+            self.assertIn(check, apply)
+        self.assertNotIn("historyShown", guard + apply, "registered history is checked on screen or not")
         self.assertRegex(js, r"function refused\(r\)[\s\S]*?401[\s\S]*?403[\s\S]*?404[\s\S]*?redirected")
+        self.assertRegex(js, r'data-ha-tab"\) === "history"\) guardPoll\(\)\.then',
+                         "showing History again checks access before the cached ask is reused")
+        self.assertIn('lastAsk = ""', js[js.index("function dropHistory("):js.index("function guardApply(")])
         self.assertIn('getAttribute("data-stops")', js, "the stepper walks the server's stops")
         self.assertNotIn("function fmt(", js, "one set-point formatter, on the server")
+
+    # -- review round 2: one guard for every page with protected data -------------------------------------
+    #: Every URL of the app: an HTML page with a recipe below, or a JSON endpoint. A new URL fails
+    #: test_every_page_registers_with_the_guard until it is classified (and, if it is a page, guarded).
+    JSON_URLS = {"home_appliances_chart", "home_appliances_rev", "home_appliances_action"}
+    PAGE_URLS = {"home_appliances_index": (views.index, False), "home_appliances_detail": (views.detail, True),
+                 "home_appliances_changes": (views.changes, True), "home_appliances_details": (views.details, True)}
+    #: Page templates (the ones that extend base.html) and the page that renders each.
+    PAGE_TEMPLATES = {"overview.html", "detail.html", "changes.html", "details.html"}
+    #: Markup that shows protected data, and the guard attribute its tag must carry.
+    PROTECTED = (("ha-spark", "data-guard-history"), ("ha-history", "data-guard-history"),
+                 ("ha-card", "data-guard-read"))
+
+    def _fixtures(self):
+        return sorted(f.stem for f in (pathlib.Path(__file__).parent / "fixtures" / "view").glob("*.json"))
+
+    def test_every_page_registers_with_the_guard(self):
+        from home_appliances import urls
+
+        names = {u.name for u in urls.urlpatterns}
+        self.assertEqual(names, set(self.PAGE_URLS) | self.JSON_URLS, "classify every new URL here")
+        tdir = pathlib.Path(views.__file__).parent / "templates" / "home_appliances"
+        pages = {t.name for t in tdir.glob("*.html") if '{% extends "base.html" %}' in t.read_text(encoding="utf-8")}
+        self.assertEqual(pages, self.PAGE_TEMPLATES, "a new page template must be rendered and checked below")
+        seen = set()
+        for fixture in self._fixtures():
+            for role in (ADMIN, GUEST):
+                for name, (view, per_key) in self.PAGE_URLS.items():
+                    for key in (self.keys(fixture, role) if per_key else [None])[:3]:
+                        try:
+                            resp = self.call(view, fixture, role, *([key] if key else []))
+                        except Http404:
+                            continue  # not this visitor's page (admins only): nothing rendered to guard
+                        if resp.status_code != 200:
+                            continue
+                        body = resp.content.decode()
+                        where = f"{name} {fixture} {role} {key}"
+                        main = re.search(r"<main\b[^>]*>", body).group(0)
+                        self.assertIn("data-rev-url=", main, where)
+                        self.assertIn("home_appliances/app.js", body, f"{where}: no guard script")
+                        if role == ADMIN:
+                            self.assertIn("data-guard-admin", main, f"{where}: admin data not registered")
+                        if key:
+                            self.assertIn(f'data-guard-read="{key}"', main, where)
+                        for cls, attr in self.PROTECTED:
+                            for tag in re.findall(r'<[a-z]+\b[^>]*\bclass="(?:[^"]* )?%s(?: [^"]*)?"[^>]*>' % cls, body):
+                                self.assertRegex(tag, attr + r'="[^"]+"', f"{where}: {cls} not registered: {tag}")
+                                seen.add(cls)
+                        if "ha-chartbox" in body:
+                            self.assertRegex(body, r'class="ha-panel ha-history"[^>]*data-guard-history=')
+        self.assertEqual(seen, {c for c, _ in self.PROTECTED}, "every kind of protected markup was exercised")
+
+    def test_refused_history_reads_the_same_rendered_and_live(self):
+        """ux §3.15: guest and admin words, the admin link, and the live denial (app.js clones #ha-nohistory)
+        showing exactly what the server renders."""
+        line = re.compile(r'<p class="ha-muted ha-noaccess-line"[^>]*>.*?</p>', re.S)
+        for fixture, role, key, text in (
+                ("sp_like", ADMIN, "arctic-hp1", "This app can't read history. Allow it in Settings → Apps → Appliances ›"),
+                ("guest_shared", GUEST, "arctic-hp1", "History isn't available here.")):
+            with self.subTest(role=role):
+                denied = self.denied(views.detail, fixture, role, key, deny=[key]).content.decode()
+                live = self.page(views.detail, fixture, role, key)
+                tpl = re.search(r'<template id="ha-nohistory">(.*?)</template>', live, re.S).group(1)
+                served = line.findall(denied)
+                self.assertEqual(len(served), 2, "the line, and the same line in the template")
+                self.assertEqual(served[0].strip(), line.search(tpl).group(0).strip())
+                self.assertEqual(visible_text(served[0]).strip(), text)
+                if role == ADMIN:
+                    self.assertIn('data-bdh-nav="hub_settings_app"', served[0])
+                    self.assertIn('data-bdh-args="[&quot;home_appliances&quot;]"', served[0])
+                else:
+                    self.assertNotIn("data-bdh-nav", served[0])
+        js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
+        deny = js[js.index("function denyHistory("):js.index("function denyAll(")]
+        self.assertIn('getElementById("ha-nohistory")', deny)
+        self.assertNotRegex(deny, r"textContent\s*=", "no second copy of the words in the script")
+        css = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.css").read_text()
+        rule = re.search(r"\.ha-noaccess-line \{([^}]*)\}", css).group(1)
+        self.assertNotRegex(rule, r"font-size|color", "same size and colour as the empty line (.ha-muted)")
+        empty = (pathlib.Path(views.__file__).parent / "templates/home_appliances/detail.html").read_text()
+        self.assertIn('<p class="ha-muted">No changes from the hub yet.</p>', empty, "the line it must match")
 
     def test_every_stepper_tap_changes_what_is_shown(self):
         """The stepper's stops read differently from each other, in order, over the whole grid, in °C and °F,
@@ -573,7 +667,9 @@ class Pages(SimpleTestCase):
     def test_every_nav_target_is_one_the_hub_resolves(self):
         """``data-bdh-nav`` names resolve through the hub's navigation list (plan §3.3, M8a-1): a new name
         needs the hub side too, so it must be added here on purpose."""
-        known = {"hub_settings_connectors", "hub_settings_apps", "hub_app", "appliances_manual", "hub_alerts"}
+        # hub_settings_app (one app's Manage page, args [app_id]) is already in the hub's NAV_NAMES on main.
+        known = {"hub_settings_connectors", "hub_settings_apps", "hub_settings_app", "hub_app", "appliances_manual",
+                 "hub_alerts"}
         seen = set()
         for name in hubdata.fixture_names():
             for role in (ADMIN, GUEST):
@@ -944,6 +1040,247 @@ class Charts(SimpleTestCase):
         self.assertNotIn("about", out["points"][-1]["t"])
 
 
+class GenericContracts(SimpleTestCase):
+    """The pages follow what an appliance declares and reports, per contract, never one vendor's model."""
+
+    def setUp(self):
+        self.factory = RequestFactory()
+
+    def _page(self, view, name, role, *args, **query):
+        request = self.factory.get("/", query)
+        request.user = ADMIN_USER if role == ADMIN else GUEST_USER
+        request.bdh_fixture, request.bdh_now = name, NOW
+        resp = view(request, *args)
+        self.assertEqual(resp.status_code, 200, f"{view.__name__} {name} {role} {args}")
+        return resp.content.decode()
+
+    def test_mode_buttons_are_the_declared_modes(self):
+        body = self._page(views.detail, "other_vendor_heater", ADMIN, "tankco-wh")
+        seg = re.findall(r'class="ha-seg[^"]*"[\s\S]*?</div>', body)[0]
+        # Its two contract modes in our order, then the connector's own Boost, with the connector's words.
+        self.assertEqual(re.findall(r'data-value="([^"]+)"', seg), ["electric", "off", "boost"])
+        self.assertIn("Boost", visible_text(seg))
+        self.assertIn("Both elements for an hour, then back to Electric.", visible_text(body))
+        for hybrid in ("Heat pump", "High demand", "Eco", "Heat pump first"):
+            self.assertNotIn(hybrid, visible_text(body))
+        # The hybrid heater still gets all five, in the usual order, with their lines.
+        sp = self._page(views.detail, "sp_like", ADMIN, "rheem-wh")
+        seg = re.findall(r'class="ha-seg[^"]*"[\s\S]*?</div>', sp)[0]
+        self.assertEqual(re.findall(r'data-value="([^"]+)"', seg), list(labels.MODE_ORDER))
+        self.assertIn("Heat pump first, elements when needed.", visible_text(sp))
+
+    def test_the_connectors_mode_words_win(self):
+        ctl = {"values": ["eco", "electric", {"id": "boost", "label": "Boost", "description": "Fast."}, "night_saver"],
+               "labels": {"eco": {"label": "Efficiency", "description": "Theirs."}, "electric": "Resistance"}}
+        opts = present.mode_options("water_heater/1", ctl, "boost")
+        self.assertEqual([(o["value"], o["label"], o["line"]) for o in opts],
+                         [("eco", "Efficiency", "Theirs."), ("electric", "Resistance", labels.MODE_LINES["electric"]),
+                          ("boost", "Boost", "Fast."), ("night_saver", "Night saver", "")])
+        a = {"controls": {"mode": ctl}}
+        self.assertEqual(present.mode_word(a, "boost"), "Boost")
+        self.assertEqual(present.mode_word(a, "eco"), "Efficiency")
+        self.assertEqual(present.mode_word({}, "eco"), "Eco")
+        self.assertEqual(present.mode_word({}, "night_saver"), "Night saver")
+        # Everywhere a mode is named: the card, Now, the readings, the chart band.
+        view = hubdata.FixtureHub("other_vendor_heater", now=NOW).view(ADMIN)
+        heater = dict(present.find(view, "tankco-wh"))
+        heater["values"] = dict(heater["values"], mode_setting={"value": "boost", "at": NOW}, mode={"value": "boost", "at": NOW})
+        u = hub_units.units("imperial")
+        self.assertEqual(present.card_facts(heater, u, TZ)[0]["value"], "Boost")
+        self.assertIn("Boost", [r["value"] for r in present.readings(heater, u, TZ, NOW)])
+        self.assertEqual(charts._band_word("mode_setting", "boost", heater), "Boost")
+
+    def test_extension_readings_show_with_the_connectors_words_and_units(self):
+        view = hubdata.FixtureHub("other_vendor_heater", now=NOW).view(ADMIN)
+        a = present.find(view, "tankco-wh")
+        rows = {r["label"]: r["value"] for r in present.readings(a, hub_units.units("imperial"), TZ, NOW)}
+        self.assertEqual(rows["Anode rod"], "82%")
+        self.assertEqual(rows["Cold water in"], "49°F", "a °C reading goes through the hub's units, whole like ours")
+        self.assertEqual(rows["Boost minutes left"], "—", "no label: its name in words, without the owner prefix")
+        metric = {r["label"]: r["value"] for r in present.readings(a, hub_units.units("metric"), TZ, NOW)}
+        self.assertEqual(metric["Cold water in"], "10°C")
+        body = visible_text(self._page(views.detail, "other_vendor_heater", ADMIN, "tankco-wh"))
+        for text in ("Anode rod", "Cold water in", "Boost minutes left"):
+            self.assertIn(text, body)
+        self.assertNotIn("tankco_", body.lower(), "never a raw sensor key (the connector's name and model may show)")
+        self.assertNotIn("Other reading", body)
+        # No charts for extension readings yet.
+        self.assertFalse({n for c in charts.specs_for(a) for names, _ in c.get("lines", ()) for n in names
+                          if n.startswith("tankco_")})
+
+    def test_health_is_the_connectors_never_the_apps(self):
+        """The app renders the hub's verdict, headline, steps and guide; it never decides health from readings
+        or vendor knowledge. Wild readings leave the pill and headline alone; the connector's incident words,
+        steps and guide are shown as sent."""
+        from home_appliances import present as p
+
+        src = pathlib.Path(p.__file__).read_text(encoding="utf-8")
+        for pattern, why in ((r"\bE\d{2,3}\b", "a vendor fault code"), (r"https?://", "a URL (guides come from the hub)"),
+                             (r"(?i)\b(filter|strainer|anode|descal\w*|desiccant|leak|legionella)\b",
+                              "upkeep knowledge (the connector's knowledge pack says it)"),
+                             (r"""(alarm_codes|fault_codes)["']\s*\)?\s*(?:\)|\])?\s*(?:==|in\b|!=|and|or|if)""",
+                              "a verdict from fault codes")):
+            self.assertNotRegex(src, pattern, why)
+        raw = json.loads((hubdata.FIXTURE_DIR / "sp_like.json").read_text(encoding="utf-8"))
+        for a in raw["appliances"]:
+            a["values"] = dict(a.get("values") or {}, alarm_codes=[["E07", "E99"], "-1m"], fault_codes=[["F1"], "-1m"],
+                               food_low=[True, "-1m"], online=[True, "-1m"])
+            a["verdict"], a["headline"] = "good", "Connector says fine."
+            a["incidents"] = [{"id": 1, "severity": "check", "title": "Zorp the frobnicator",
+                               "headline": "Zorp it.", "text": "Their words.", "steps": ["One.", "Two."],
+                               "guide": {"title": "Zorping", "url": "https://example.invalid/zorp", "args": ["x"]},
+                               "ackable": True}] if a["key"] == "rheem-wh" else []
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(hubdata, "FIXTURE_DIR", pathlib.Path(d)):
+            (pathlib.Path(d) / "wild.json").write_text(json.dumps(raw), encoding="utf-8")
+            view = hubdata.FixtureHub("wild", now=NOW).view(ADMIN)
+            for a in view["appliances"]:
+                if a["key"] == "rheem-wh":
+                    continue
+                c = present.card(a, view, hub_units.units("metric"), TZ, ADMIN)
+                self.assertEqual(c["pill"]["cls"], "good", a["key"])
+                self.assertEqual(c["headline"], "Connector says fine.", a["key"])
+            body = self._page(views.detail, "wild", ADMIN, "rheem-wh")
+            text = visible_text(body)
+            for words in ("Zorp the frobnicator", "Their words.", "One.", "Two.", "Zorping"):
+                self.assertIn(words, text)
+
+    def test_an_unknown_mode_gets_plain_words_and_still_works(self):
+        opts = present.mode_options("water_heater/1", {"values": ["off", "turbo_boost", {"id": "vac", "label": "Away"}]},
+                                    "turbo_boost")
+        self.assertEqual([(o["value"], o["label"], o["line"], o["reported"]) for o in opts],
+                         [("off", "Off", labels.MODE_LINES.get("off", ""), False),
+                          ("turbo_boost", labels.words("turbo_boost"), "", True), ("vac", "Away", "", False)])
+        # No declared list: the contract's own enum (water_heater/1 names the five modes).
+        self.assertEqual([o["value"] for o in present.mode_options("water_heater/1", {}, None)], list(labels.MODE_ORDER))
+
+    def test_mode_words_are_generic(self):
+        self.assertEqual(labels.MODE_WORDS["eco"], "Eco")
+        src = "\n".join(f.read_text(encoding="utf-8") for f in pathlib.Path(views.__file__).parent.rglob("*")
+                        if f.suffix in (".py", ".html", ".js") and "tests" not in f.parts)
+        for vendor in ("Energy Saver", "Rheem", "ProTerra", "EcoNet", "Arctic", "Govee", "PetKit", "TankCo"):
+            self.assertNotIn(vendor, src, f"vendor wording {vendor!r} in the app; it belongs in fixtures/connectors")
+
+    def test_setpoint_grid_falls_back_to_the_contract_range(self):
+        self.assertEqual(present.setpoint_grid("water_heater/1", {}), (40, 70, 0.5))
+        self.assertEqual(present.setpoint_grid("water_heater/1", {"min": 45, "max": 55}), (45, 55, 0.5))
+        self.assertEqual(present.setpoint_grid("water_heater/1", {"grid": {"lo": 43.333333, "hi": 60.0, "step": 0.555556}}),
+                         (43.333333, 60.0, 0.555556))
+
+    def test_a_whole_fahrenheit_grid_steps_one_degree(self):
+        u = hub_units.units("imperial")
+        texts = [t for _c, t in present.setpoint_stops(43.333333, 60.0, 0.555556, u)]
+        self.assertEqual(texts, [f"{f}°F" for f in range(110, 141)])
+
+    def test_a_tap_from_any_reported_set_point_changes_the_text(self):
+        """Whatever the heater reports (on its own grid, in its own unit), the stepper starts on the stop that
+        reads the same, and + / − (app.js: the next stop past it) always lands on a different text."""
+        for system in ("metric", "imperial"):
+            u = hub_units.units(system)
+            for grid in ((43.5, 60, 0.5), (43.333333, 60.0, 0.555556), (40, 70, 0.5)):
+                stops = present.setpoint_stops(*grid, u)
+                for reported in [grid[0] + i * 0.137 for i in range(int((grid[1] - grid[0]) / 0.137))]:
+                    with self.subTest(system=system, grid=grid, reported=reported):
+                        cur = present.snap_to_stop(reported, stops)
+                        here = next(t for c, t in stops if c == cur)
+                        self.assertEqual(here, present.setpoint_parts(cur, u)[0] + u.temp_unit)
+                        up = next((t for c, t in stops if c > cur + 1e-9), None)
+                        down = next((t for c, t in reversed(stops) if c < cur - 1e-9), None)
+                        for t in (up, down):
+                            self.assertNotEqual(t, here)
+        body = self._page(views.detail, "other_vendor_heater", ADMIN, "tankco-wh")
+        st = re.search(r'class="ha-stepper"[^>]*data-value="([^"]+)"[^>]*data-stops="([^"]+)"', body)
+        stops = json.loads(html.unescape(st.group(2)))
+        self.assertIn(float(st.group(1)), [c for c, _t in stops], "the stepper starts on a stop")
+
+    def test_the_other_vendors_heater_reads_from_its_tank(self):
+        body = visible_text(self._page(views.detail, "other_vendor_heater", ADMIN, "tankco-wh"))
+        self.assertNotIn("hot water", body.lower().replace("no hot water", ""))
+        self.assertNotIn("Vacation", body)
+        self.assertIn("°F", body)
+        a = present.find(hubdata.FixtureHub("other_vendor_heater", now=NOW).view(ADMIN), "tankco-wh")
+        self.assertNotIn("Tank", [f["label"] for f in present.now_facts(a, hub_units.units("imperial"), TZ)],
+                         "the tank is the big reading already; no second Tank cell")
+        ov = self._page(views.index, "other_vendor_heater", ADMIN)
+        self.assertIn('data-guard-history="tankco-wh"', ov, "the card's sparkline falls back to the tank")
+        self.assertIn("tank", visible_text(ov))
+        card = present.card(present.find(hubdata.FixtureHub("other_vendor_heater", now=NOW).view(ADMIN), "tankco-wh"),
+                            hubdata.FixtureHub("other_vendor_heater", now=NOW).view(ADMIN),
+                            hub_units.units("imperial"), TZ, ADMIN)
+        self.assertEqual(card["spark"], "upper_tank_temp")
+
+    def test_a_minimal_heat_pump_shows_only_what_it_reports(self):
+        body = self._page(views.detail, "minimal_heat_pump", ADMIN, "minimal-hp", tab="history")
+        text = visible_text(body)
+        for gone in ("Efficiency", "Power", "Outdoor", "Flow", "Heat out", "Water in"):
+            self.assertNotIn(gone, text)
+        self.assertIn("Water out", text)
+        ids = [c["id"] for c in charts.chart_list(present.find(hubdata.FixtureHub("minimal_heat_pump", now=NOW).view(ADMIN),
+                                                                            "minimal-hp"))]
+        self.assertEqual(len(ids), 1, ids)
+
+    #: Markup that must never render empty (an empty section is a missing reading's leftover).
+    EMPTY = re.compile(r'<(dl|ul|ol|section|fieldset)\b([^>]*class="[^"]*\bha-[^"]*"[^>]*)>\s*</\1>')
+
+    def _variants(self):
+        """For each contract: one fixture appliance with only the contract's required readings, and one per
+        optional reading or control taken away."""
+        from bdh_sdk import appliance_contracts as ac
+
+        raw = json.loads((hubdata.FIXTURE_DIR / "sp_like.json").read_text(encoding="utf-8"))
+        out = {}
+        for a in raw["appliances"]:
+            c = ac.BASE[a["type"]]
+            required = {s for s, d in c.sensors.items() if d.required}
+            values = a.get("values") or {}
+            out[f"{a['key']}--required"] = dict(a, values={s: v for s, v in values.items() if s in required},
+                                                controls={}, override=None)
+            for s in sorted(set(values) - required):
+                out[f"{a['key']}--no-{s}"] = dict(a, values={k: v for k, v in values.items() if k != s})
+            for name in sorted(a.get("controls") or {}):
+                out[f"{a['key']}--noctl-{name}"] = dict(a, controls={k: v for k, v in a["controls"].items() if k != name})
+        return raw, out
+
+    def test_every_page_renders_with_any_optional_reading_missing(self):
+        import tempfile
+        from unittest import mock
+
+        raw, variants = self._variants()
+        self.assertGreater(len(variants), 20)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(hubdata, "FIXTURE_DIR", pathlib.Path(d)):
+            for name, a in variants.items():
+                fx = dict(raw, appliances=[a])
+                (pathlib.Path(d) / f"{name}.json").write_text(json.dumps(fx), encoding="utf-8")
+            for name, a in variants.items():
+                key = a["key"]
+                for role in (ADMIN, GUEST):
+                    if role == GUEST and not a.get("guest_shared"):
+                        continue
+                    with self.subTest(variant=name, role=role):
+                        pages = [self._page(views.index, name, role),
+                                 self._page(views.detail, name, role, key),
+                                 self._page(views.detail, name, role, key, tab="history")]
+                        if role == ADMIN:
+                            pages += [self._page(views.changes, name, role, key),
+                                      self._page(views.details, name, role, key)]
+                        for body in pages:
+                            self.assertIsNone(self.EMPTY.search(body), f"{name}: empty section")
+                            text = visible_text(body)
+                            for junk in ("None", "nan", "{}", "[]", "undefined"):
+                                self.assertNotRegex(text, rf"(?<![\w-]){re.escape(junk)}(?![\w-])", f"{name}: {junk}")
+                        hub = hubdata.FixtureHub(name, now=NOW)
+                        view = hub.view(role)
+                        found = present.find(view, key)
+                        reported = set(found.get("values") or {})
+                        for spec in charts.specs_for(found):
+                            for names, _lbl in spec.get("lines", ()):
+                                self.assertTrue(set(names) & reported, f"{name}: a line for {names} it doesn't report")
+                        out = charts.render_all(hub, found, view, "24h", 900)
+                        for o in out:
+                            self.assertTrue(o["svg"] or o["note"], f"{name}: chart {o['title']} has neither")
+
 class Words(SimpleTestCase):
     def test_every_contract_sensor_has_a_label(self):
         from bdh_sdk import appliances as ap
@@ -1156,7 +1493,7 @@ class LiveHubTests(SimpleTestCase):
             self.assertEqual(bucket.refused, [])
 
     def test_a_refusal_blanks_only_its_own_chart(self):
-        """Another tab (or a restart) spent the hub's bucket: the refused series' charts say "No data right now"
+        """Another tab (or a restart) spent the hub's bucket: the refused series' charts say "Couldn't load just now"
         with a retry; the others still draw."""
         from bdh_sdk.testing import install_fake_appliances
 
@@ -1172,7 +1509,7 @@ class LiveHubTests(SimpleTestCase):
                 hit = any(s in bucket.refused for names, _ in lines for s in names)
                 with self.subTest(chart=o["id"]):
                     if hit and not o["svg"]:
-                        self.assertEqual((o["retry"], o["note"], o["points"]), (True, "No data right now", []))
+                        self.assertEqual((o["retry"], o["note"], o["points"]), (True, charts.THROTTLED, []))
                     else:
                         self.assertFalse(o["retry"])
             self.assertTrue(any(o["retry"] for o in out.values()))

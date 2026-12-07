@@ -41,10 +41,15 @@ SENSOR_KIND = {
     "eev_steps": " steps", "last_fed_portions": "portions",
 }
 
-#: The water heater's mode words (the hub's ``results.MODE_WORDS``) and their one line (``ui.MODE_LINES``).
+#: The water heater's mode words and their one line, for the modes ``water_heater/1`` names. The Mode
+#: control shows only the modes the appliance's control declares (``controls.mode.values``), in this order;
+#: a mode not listed here gets :func:`words` and no line. Generic words, never a vendor's marketing name.
 MODE_ORDER = ("eco", "heat_pump", "high_demand", "electric", "off")
-MODE_WORDS = {"off": "Off", "eco": "Energy Saver", "heat_pump": "Heat pump", "high_demand": "High demand",
+MODE_WORDS = {"off": "Off", "eco": "Eco", "heat_pump": "Heat pump", "high_demand": "High demand",
               "electric": "Electric"}
+#: The lines compare a hybrid heater's modes with each other ("uses the most power"), so they are shown only
+#: when the control offers a heat-pump mode. "Off" reads the same on any heater.
+HYBRID_MODES = frozenset({"eco", "heat_pump", "high_demand"})
 MODE_LINES = {
     "eco": "Heat pump first, elements when needed. The usual setting.",
     "heat_pump": "Heat pump only. Cheapest, slowest to reheat.",

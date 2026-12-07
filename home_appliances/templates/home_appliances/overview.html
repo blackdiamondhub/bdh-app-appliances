@@ -5,7 +5,7 @@
 {% block extra_head %}{% include "home_appliances/_head.html" %}{% endblock %}
 {% block content %}
 {% include "home_appliances/_icons.html" %}
-<main class="ha-app" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}"{% if down %} data-down="1"{% endif %}>
+<main class="ha-app" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}"{% if down %} data-down="1"{% endif %}{% if is_admin %} data-guard-admin{% endif %}>
   <h1 class="visually-hidden">Appliances</h1>
   {% if down %}
   <section class="ha-down" role="status">

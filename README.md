@@ -23,7 +23,7 @@ point, Set back, Send anyway, names and rooms) render with the real confirm flow
   Until the hub projects guest sharing (M8a-1), a guest sees **nothing** here (fail closed).
   History calls go through `HistoryBudget`, which mirrors the hub's per-app limit for
   `appliances.history` (1/s, burst 5): a page draws its charts within it, and a chart the
-  hub refuses right now shows "No data right now" with "Try again", leaving the others drawn.
+  hub refuses right now shows "<chart> · Couldn't load just now" with "Try again", leaving the others drawn.
 
 Access rules the app holds itself to (the hub enforces them too):
 

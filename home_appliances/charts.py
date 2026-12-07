@@ -41,12 +41,34 @@ RANGES = {k: (title, span, step) for k, title, span, step in present.ranges()}
 COLOURS = ("l1", "l2")
 
 
-def chart_list(contract):
-    return [{"id": c["id"], "title": c["title"]} for c in CHARTS.get(contract, ())]
+def specs_for(a):
+    """The curated charts ``a`` can draw: each needs one line sensor (or its band, or feeds) that ``a``'s
+    connector reports; a missing optional sensor drops only its own line, a chart with none of them goes.
+    A chart whose first line is missing takes the first reported line's name ("Tank", not "Hot water")."""
+    out = []
+    for c in CHARTS.get(present._base_type(a), ()):
+        if c.get("kind") == "feeds":
+            if present.has(a, "last_fed_at"):
+                out.append(c)
+            continue
+        lines = [(names, lbl) for names, lbl in c["lines"] if _reported(a, names)]
+        if not lines:
+            continue
+        spec = dict(c, lines=lines)
+        if lines[0] is not c["lines"][0] and lines[0][0] != c["lines"][0][0]:
+            spec["title"] = lines[0][1]
+        if spec.get("band") and not _reported(a, [spec["band"]]):
+            spec["band"] = None
+        out.append(spec)
+    return out
 
 
-def _spec(contract, chart_id):
-    for c in CHARTS.get(contract, ()):
+def chart_list(a):
+    return [{"id": c["id"], "title": c["title"]} for c in specs_for(a)]
+
+
+def _spec(a, chart_id):
+    for c in specs_for(a):
         if c["id"] == chart_id:
             return c
     raise KeyError(chart_id)
@@ -195,7 +217,7 @@ def _band_colour(v):
     return labels.BAND_COLOURS.get(v, "#7cc4ff"), False
 
 
-def _band_svg(segments, since, until, f, y, h, sensor, phone):
+def _band_svg(segments, since, until, f, y, h, sensor, phone, a=None):
     """The band under the axis. Gaps say "No data"; the current value is labelled at the band's right end
     (like the lines' end labels), on a tag of its own colour when its segment is too short for the word."""
     span = (until - since).total_seconds()
@@ -215,7 +237,7 @@ def _band_svg(segments, since, until, f, y, h, sensor, phone):
             continue
         colour, dark = _band_colour(v)
         out.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}" fill="{colour}"/>')
-        words.append((x, w, _band_word(sensor, v), "dk" if dark else ""))
+        words.append((x, w, _band_word(sensor, v, a), "dk" if dark else ""))
     # The current value: the last segment, if it reaches the end of the range.
     tag_left = f["x1"] + 1
     if items and items[-1][0] + items[-1][1] >= f["x1"] - 1:
@@ -241,9 +263,9 @@ def _band_svg(segments, since, until, f, y, h, sensor, phone):
     return "".join(out)
 
 
-def _band_word(sensor, v):
+def _band_word(sensor, v, a=None):
     if sensor in ("mode_setting", "mode"):
-        return labels.MODE_WORDS.get(v, labels.words(v))
+        return present.mode_word(a or {}, v)
     if sensor == "on":
         return "On" if v else "Off"
     if sensor == "food_low":
@@ -304,20 +326,24 @@ def _scales(series):
     return scales
 
 
+#: A chart the hub's history budget refused for now (ux §3.14). Never "No data": that means nothing was recorded.
+THROTTLED = "Couldn't load just now"
+
+
 def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None):
     """``{"svg", "points", "title", "aria", "empty", "retry", "note", "x0", "x1"}`` for one chart of ``a``.
 
     ``geometry`` (``{"x0", "x1"}``) forces the plot's left and right edges, so stacked charts line up
     (``render_all``). A chart with nothing to draw is ``empty`` with a one-line ``note`` and no SVG; one the
-    hub's history budget refused right now is also ``retry`` ("No data right now", "Try again"). A refusal
+    hub's history budget refused right now is also ``retry`` ("Couldn't load just now", "Try again"; ux §3.14). A refusal
     (:class:`hubdata.NoAccess`) is never drawn around: it propagates, and the page drops its history.
     """
     try:
         return _render(hub, a, view, chart_id, range_key, width, phone, geometry)
     except hubdata.Throttled:
-        spec = _spec(present._base_type(a), chart_id)
-        return {"svg": "", "points": [], "title": spec["title"], "aria": f"{spec['title']}: no data right now",
-                "band_title": "", "empty": True, "retry": True, "note": "No data right now", "x0": None, "x1": None}
+        spec = _spec(a, chart_id)
+        return {"svg": "", "points": [], "title": spec["title"], "aria": f"{spec['title']}: {THROTTLED}",
+                "band_title": "", "empty": True, "retry": True, "note": THROTTLED, "x0": None, "x1": None}
 
 
 def _reported(a, sensors):
@@ -328,7 +354,7 @@ def _reported(a, sensors):
 
 def _render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None):
     contract = present._base_type(a)
-    spec = _spec(contract, chart_id)
+    spec = _spec(a, chart_id)
     title_r, span, step = RANGES[range_key]
     tz, u = present.tzinfo(view), hub_units.units(view.get("units"))
     until = view["now"]
@@ -545,7 +571,7 @@ def _render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None
     if band:
         segs = hub.segments(a["key"], band, since, until) if _reported(a, [band]) else [
             [since.timestamp(), until.timestamp(), None]]
-        parts.append(_band_svg(segs, since, until, f, band_y, band_h, band, phone))
+        parts.append(_band_svg(segs, since, until, f, band_y, band_h, band, phone, a))
         aria += f", with {_band_title(band).lower()} below"
     parts.append(f'<line class="xh" x1="0" x2="0" y1="{y_top}" y2="{y_bot}" visibility="hidden"/>')
     svg = (f'<svg class="ha-chart" xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
@@ -621,7 +647,7 @@ def render_all(hub, a, view, range_key, width, phone=False):
     """Every chart of ``a`` on one shared plot width and right gutter, so times line up down the stack
     (ux finding 5): the leftmost left edge any chart needs and the leftmost right edge."""
     memo = _Memo(hub)
-    ids = [c["id"] for c in CHARTS.get(present._base_type(a), ())]
+    ids = [c["id"] for c in specs_for(a)]
     out = [render(memo, a, view, cid, range_key, width, phone) for cid in ids]
     drawn = [o for o in out if not o["empty"]]
     if len(drawn) > 1:

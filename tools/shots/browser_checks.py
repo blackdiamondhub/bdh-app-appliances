@@ -88,7 +88,7 @@ def revoke_history(browser):
     c.page.wait_for_timeout(POLL_MS + 1500)
     d = c.data()
     c.expect(d["svgs"] == 0 and d["points"] == 0 and d["readout"] == 0, f"after: history still on the page: {d}")
-    c.expect("History isn't available here anymore." in d["noaccess"], f"after: no no-access line: {d}")
+    c.expect("This app can't read history." in d["noaccess"], f"after: no no-access line: {d}")
     c.page.screenshot(path="/out/noaccess-history-1920.png", full_page=False)
     return c.close()
 
@@ -118,8 +118,8 @@ def sign_out(browser):
     return c.close()
 
 
-def stepper(browser, fixture, unit):
-    c = Check(browser, f"stepper stages a value ({fixture})", WALL, f"a/rheem-wh/?fx={fixture}&as=admin")
+def stepper(browser, fixture, unit, key="rheem-wh"):
+    c = Check(browser, f"stepper stages a value ({fixture})", WALL, f"a/{key}/?fx={fixture}&as=admin")
     before = c.page.locator(".ha-stepper .ha-val").inner_text()
     up = c.page.locator('.ha-stepper [data-step-dir="1"]')
     c.expect(up.is_enabled(), "the + button is disabled in this fixture")
@@ -131,6 +131,52 @@ def stepper(browser, fixture, unit):
     c.expect(send == f"Set to {after}", f"Set button reads {send!r}, value {after!r}")
     c.expect(not c.page.locator(".ha-sendrow").first.is_hidden(), "no Set/Cancel row")
     return c.close()
+
+
+# -- review round 2: the shared guard on every page ---------------------------------------------------
+
+def overview_sparklines(browser):
+    c = Check(browser, "overview: revoking history drops that card's sparkline", WALL, "?fx=sp_like&as=admin")
+    spark = '.ha-spark[data-guard-history="arctic-hp1"]'
+    c.expect(c.page.locator(spark).count() > 0, "before: no sparkline for arctic-hp1")
+    c.cookie("shot_deny", "arctic-hp1")
+    c.page.wait_for_timeout(POLL_MS + 1500)
+    c.expect(c.page.locator(spark).count() == 0, "after: the sparkline is still drawn")
+    c.expect(c.page.locator('.ha-card[data-guard-read="arctic-hp1"]').count() == 1, "after: the card itself went")
+    return c.close()
+
+
+def phone_now_then_history(browser):
+    c = Check(browser, "phone: revoke on Now, then open History", PHONE, "a/arctic-hp1/?fx=sp_like&as=admin")
+    c.page.locator('[data-ha-tab="history"]').click()
+    c.page.wait_for_timeout(1000)
+    c.expect(c.data()["svgs"] > 0, "before: History didn't draw")
+    c.page.locator('[data-ha-tab="now"]').click()
+    c.cookie("shot_deny", "arctic-hp1")
+    c.page.wait_for_timeout(POLL_MS + 1500)
+    asked = len(c.charts)
+    c.page.locator('[data-ha-tab="history"]').click()
+    c.page.wait_for_timeout(1500)
+    d = c.data()
+    c.expect(d["svgs"] == 0 and d["points"] == 0, f"History still shows charts: {d}")
+    c.expect(len(c.charts) == asked, f"opening History asked for {len(c.charts) - asked} charts after the denial")
+    c.expect("This app can't read history." in d["noaccess"], f"no refused line: {d}")
+    return c.close()
+
+
+def admin_pages_sign_out(browser):
+    out = []
+    for page in ("changes", "details"):
+        c = Check(browser, f"{page}: sign-out clears admin data", WALL, f"a/rheem-wh/{page}?fx=sp_like&as=admin")
+        before = c.page.locator("main").inner_text()
+        c.expect(len(before) > 40, f"before: {page} is empty")
+        c.cookie("shot_as", "guest")
+        c.page.wait_for_timeout(POLL_MS + 1500)
+        after = c.page.locator("main").inner_text()
+        c.expect("You're signed out." in after, f"after: no signed-out state: {after[:120]!r}")
+        c.expect("Stefan" not in after and "Mechanical room" not in after, f"after: admin data left: {after[:200]!r}")
+        out.append(c.close())
+    return out
 
 
 def budget(browser):
@@ -157,7 +203,10 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch()
         results += [revoke_history(browser), revoke_history_phone(browser), sign_out(browser),
-                    stepper(browser, "maintenance_due", "°C"), stepper(browser, "imperial", "°F")]
+                    stepper(browser, "maintenance_due", "°C"), stepper(browser, "imperial", "°F"),
+                    stepper(browser, "other_vendor_heater", "°F", "tankco-wh"),
+                    overview_sparklines(browser), phone_now_then_history(browser)]
+        results += admin_pages_sign_out(browser)
         results += budget(browser)
         browser.close()
     for r in results:

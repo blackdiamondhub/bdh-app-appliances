@@ -69,6 +69,16 @@ SHOTS = [
     ("hp1-retry", "a/arctic-hp1/", "fx=sp_like&throttle=cop", [WALL, PHONE], None),
     ("hp1-retry-phone-history", "a/arctic-hp1/", "fx=sp_like&throttle=cop&tab=history", [PHONE], None),
     ("hp1-noaccess", "a/arctic-hp1/", "fx=sp_like&deny=arctic-hp1", [WALL], None),
+    ("hp1-noaccess-guest", "a/arctic-hp1/", "fx=guest_shared&as=guest&deny=arctic-hp1", [WALL], None),
+    # Not Stefan's appliances: another vendor's plain electric tank (2 modes, whole °F grid, no hot-water estimate,
+    # no vacation) and a heat pump that reports only water out (ux review of the generic pages).
+    ("other-heater", "a/tankco-wh/", "fx=other_vendor_heater", [WALL, PHONE], None),
+    ("other-heater-history", "a/tankco-wh/", "fx=other_vendor_heater&tab=history", [PHONE], None),
+    ("other-heater-readings", "a/tankco-wh/", "fx=other_vendor_heater", [WALL, PHONE],
+     "document.querySelector('details.ha-more').open = true"),
+    ("other-heater-overview", "", "fx=other_vendor_heater", [WALL, PHONE], None),
+    ("minimal-hp", "a/minimal-hp/", "fx=minimal_heat_pump", [WALL, PHONE], None),
+    ("minimal-hp-overview", "", "fx=minimal_heat_pump", [WALL, PHONE], None),
     ("heater-guest", "a/rheem-wh/", "fx=guest_heater&as=guest", [WALL, PHONE], None),
     ("heater-guest-history", "a/rheem-wh/", "fx=guest_heater&as=guest&tab=history", [PHONE], None),
 ]

@@ -32,17 +32,16 @@
   /* ---- losing access: drop the data at once, whatever the user is doing (a denial is never deferred) ---- */
   var denied = false;
   function escapeText(t) { var d = document.createElement("div"); d.textContent = t; return d.innerHTML; }
-  /* The hub stopped giving this visitor the history: every chart, its points and the readout go. */
-  function denyHistory() {
-    var panel = $(".ha-history");
-    chartUrl = null;
+  /* The hub stopped giving this visitor the history: every chart, its points and the readout go, and the
+     server's own refused line (the #ha-nohistory template, the same partial the server renders) takes their place. */
+  function denyHistory(panel) {
+    panel = panel || $(".ha-history");
+    chartUrl = null; lastAsk = ""; clearTimeout(chartTimer);
     if (!panel || $(".ha-noaccess-line", panel)) return;
     $$(".ha-chartbox", panel).forEach(function (box) { box.parentNode.removeChild(box); });
     var chips = $(".ha-chips", panel); if (chips) chips.parentNode.removeChild(chips);
-    var p = document.createElement("p");
-    p.className = "ha-noaccess-line"; p.setAttribute("role", "status");
-    p.textContent = "History isn't available here anymore.";
-    panel.appendChild(p);
+    var tpl = document.getElementById("ha-nohistory");
+    if (tpl) panel.appendChild(tpl.content.cloneNode(true));
   }
   /* The page itself is no longer for this visitor (signed out, sharing or the app's grant revoked). */
   function denyAll(signedOut) {
@@ -127,7 +126,10 @@
   });
 
   $$("[data-ha-tab]").forEach(function (a) {
-    a.addEventListener("click", function () { if (a.getAttribute("data-ha-tab") === "history") refetchCharts(); });
+    /* Showing History again: the guard checks access first; the cached ask is reused only once that passes. */
+    a.addEventListener("click", function () {
+      if (a.getAttribute("data-ha-tab") === "history") guardPoll().then(function () { refetchCharts(); });
+    });
   });
   $$("[data-ha-range]").forEach(function (a) {
     a.addEventListener("click", function (e) {
@@ -340,29 +342,75 @@
   /* Hub down: "Try now" reloads; the poll below reloads by itself once the hub answers. */
   main.addEventListener("click", function (e) { if (e.target.closest("[data-ha-retry]")) window.location.reload(); });
 
-  /* ---- rev poll: a cheap "has anything changed" check; paused while hidden so a background tab can't keep the app awake.
-     It also carries the visitor's role and access: losing either drops the data at once, mid-interaction too. ---- */
+  /* ---- the guard: one poll for everything protected on the page (review round 2) ----
+     Protected data registers with attributes, and the guard asks the app (api/rev) about all of it:
+       data-guard-admin on main    the page was drawn for an admin (admin data): a role drop signs it out;
+       data-guard-read="<key>"     shows that appliance (the page's main, or one overview card);
+       data-guard-history="<key>"  shows its history (the detail's History panel, a card's sparkline).
+     Registered history is checked whether it's on screen or not (a phone's other tab), and a denial drops that
+     data at once, mid-interaction too. The poll pauses only while the browser tab itself is hidden, so a
+     background tab can't keep the app awake; showing it again checks first (plan §3, M8). */
   var revUrl = main.getAttribute("data-rev-url"), rev = main.getAttribute("data-rev"), timer = null;
-  var pageRole = main.getAttribute("data-role"), pageKey = main.getAttribute("data-key");
-  function poll() {
-    if (document.hidden || !revUrl || denied) return;
-    var q = "";
-    if (pageKey) q = "?key=" + encodeURIComponent(pageKey) + (drawn() && historyShown() ? "&h=1" : "");
-    fetch(revUrl + q, { credentials: "same-origin" }).then(function (r) {
+  var pageRole = main.getAttribute("data-role");
+  function sel(attr, key) { return "[" + attr + '="' + (window.CSS && CSS.escape ? CSS.escape(key) : key) + '"]'; }
+  function registered(attr) {
+    var seen = {}, out = [];
+    $$("[" + attr + "]").forEach(function (el) { var k = el.getAttribute(attr); if (k && !seen[k]) { seen[k] = 1; out.push(k); } });
+    return out;
+  }
+  function guardQuery() {
+    var q = [], reads = registered("data-guard-read"), hist = registered("data-guard-history");
+    if (reads.length) q.push("keys=" + reads.map(encodeURIComponent).join(","));
+    if (hist.length) q.push("h=" + hist.map(encodeURIComponent).join(","));
+    return q.length ? "?" + q.join("&") : "";
+  }
+  function dropRead(key) {
+    $$(sel("data-guard-read", key)).forEach(function (el) {
+      if (el === main) denyAll(false); else if (el.parentNode) el.parentNode.removeChild(el);
+    });
+  }
+  function dropHistory(key) {
+    lastAsk = "";
+    $$(sel("data-guard-history", key)).forEach(function (el) {
+      if (el.classList.contains("ha-history")) denyHistory(el); else if (el.parentNode) el.parentNode.removeChild(el);
+    });
+  }
+  /* What the guard does with an answer. Denials first, before anything can defer them. */
+  function guardApply(j) {
+    if (main.hasAttribute("data-guard-admin") && j.role && j.role !== "admin") { denyAll(true); return; }
+    var acc = j.access || {};
+    Object.keys(acc).forEach(function (k) {
+      if (denied) return;
+      if (acc[k].read === false) dropRead(k);
+      else if (acc[k].history === false) dropHistory(k);
+    });
+  }
+  function guardPoll() {
+    if (!revUrl || denied) return Promise.resolve(null);
+    return fetch(revUrl + guardQuery(), { credentials: "same-origin" }).then(function (r) {
       if (refused(r)) { denyAll(false); return null; }
       return r.ok ? r.json() : null;
     }).then(function (j) {
-      if (!j || j.rev === undefined || denied) return;
-      if (pageRole === "admin" && j.role && j.role !== "admin") { denyAll(true); return; }
-      if (j.access && j.access.read === false) { denyAll(false); return; }
-      if (j.access && j.access.history === false) denyHistory();
-      if (main.hasAttribute("data-down")) { if (j.rev !== null && !j.unreachable) window.location.reload(); return; }
-      if (String(j.rev) === String(rev) && (!j.role || j.role === pageRole)) return;
-      if (staged || sheetOpen || (document.activeElement && document.activeElement.tagName === "INPUT")) return;
+      if (!j || j.rev === undefined || denied) return null;
+      guardApply(j);
+      return denied ? null : j;
+    }).catch(function () { return null; });
+  }
+  function poll() {
+    if (document.hidden) return Promise.resolve(null);
+    return guardPoll().then(function (j) {
+      if (!j) return null;
+      if (main.hasAttribute("data-down")) { if (j.rev !== null && !j.unreachable) window.location.reload(); return j; }
+      if (String(j.rev) === String(rev) && (!j.role || j.role === pageRole)) return j;
+      if (staged || sheetOpen || (document.activeElement && document.activeElement.tagName === "INPUT")) return j;
       window.location.reload();
-    }).catch(function () {});
+      return j;
+    });
   }
   function schedule() { clearInterval(timer); timer = document.hidden || denied ? null : setInterval(poll, 5000); }
-  document.addEventListener("visibilitychange", function () { schedule(); if (!document.hidden) { poll(); refetchCharts(); } });
+  document.addEventListener("visibilitychange", function () {
+    schedule();
+    if (!document.hidden) poll().then(function (j) { if (j) refetchCharts(); });
+  });
   schedule();
 })();
