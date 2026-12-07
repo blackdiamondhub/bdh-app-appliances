@@ -19,6 +19,14 @@ class ShotMiddleware:
         request.user = ADMIN if picked["as"] == "admin" else GUEST
         request.bdh_fixture = picked["fx"]
         request.bdh_now = CLOCKS.get(picked["clock"], CLOCKS["day"])
+        # Keys whose history the "hub" refuses: ``?deny=`` for one page, or a ``shot_deny`` cookie a browser
+        # check sets mid-page (revocation while the visitor is interacting). Never written back as a cookie,
+        # so it can't leak into the next shot.
+        deny = request.GET.get("deny") or request.COOKIES.get("shot_deny") or ""
+        request.bdh_deny_history = frozenset(k for k in deny.split(",") if k)
+        # Sensors the "hub" refuses as over budget (the chart's "Try again" state): ``?throttle=`` or a
+        # ``shot_throttle`` cookie the shot sets on its own context. Never written back.
+        request.bdh_throttle = frozenset(k for k in (request.GET.get("throttle") or request.COOKIES.get("shot_throttle") or "").split(",") if k)
         response = self.get_response(request)
         for name, value in picked.items():
             response.set_cookie(f"shot_{name}", value)

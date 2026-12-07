@@ -16,13 +16,22 @@ chart series and the write actions. Two sources:
 
 Role is always the hub's: ``admin`` or ``guest`` from the signed identity.
 A guest gets the guest-safe projection (plan §2.2): shared, normal-sensitivity
-appliances only; never the hub's headline, incident text, identity, changes,
-overrides or a water heater.
+appliances only, history included; never the hub's headline, incident text,
+identity, changes or overrides, and never a control of a water heater (the
+hub's hard rule: guests may see a shared heater but not change it).
+
+History reads go through :class:`HistoryBudget`, the app-side mirror of the
+hub's ``appliances.history`` bucket, so a page paces itself inside it. A
+refused read is :class:`NoAccess` (the grant or sharing is gone: the page
+drops what it shows) or :class:`Throttled` (only that chart goes blank, with
+"Try again").
 """
 import hashlib
 import json
 import math
 import random
+import threading
+import time
 from datetime import datetime, timedelta, timezone as dt_timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -31,8 +40,9 @@ from . import labels
 
 FIXTURE_DIR = Path(__file__).parent / "tests" / "fixtures" / "view"
 ADMIN, GUEST = "admin", "guest"
-#: Types never shown to guests, whatever the sharing switch says (plan §2.6).
-NEVER_GUEST = frozenset({"water_heater/1"})
+#: Contracts guests never control, whatever the sharing switch says (the hub's ``GUEST_CONTROL_FORBIDDEN``).
+#: Guests still *see* a shared heater (overview, detail, History); they get no control markup.
+GUEST_CONTROL_FORBIDDEN = frozenset({"water_heater/1"})
 #: How long a reading counts as fresh when the hub doesn't say (LiveHub only).
 FRESH_S = 15 * 60
 
@@ -43,6 +53,53 @@ class HubUnavailable(Exception):
 
 class NotYet(Exception):
     """The hub this app talks to can't do this yet (it needs M8a)."""
+
+
+class NoAccess(Exception):
+    """The hub refused: the app's grant or the guest sharing for this appliance is gone. Never retried."""
+
+
+class Throttled(Exception):
+    """Over the hub's history budget right now; only the chart that asked goes blank (with "Try again")."""
+
+
+#: Hub error codes that mean "not for you" (the hub answers ``not_found`` for an appliance it hides).
+DENIED_CODES = frozenset({"forbidden", "not_found", "no_access", "bad_ticket"})
+
+
+class HistoryBudget:
+    """The hub's ``appliances.history`` bucket for this app (PR2 ``broker/ratelimit.py``: 1/s, burst 5),
+    mirrored here so the app spends it in order instead of being refused.
+
+    :meth:`take` books a token, waiting up to ``max_wait`` seconds for one; past that it raises
+    :class:`Throttled` at once (no queue builds up behind a slow page). Booking happens under the lock
+    and the wait outside it, so callers in other threads see the debt and wait their turn.
+    """
+
+    RATE, BURST, MAX_WAIT = 1.0, 5.0, 1.5
+
+    def __init__(self, clock=time.monotonic, sleep=time.sleep):
+        self.clock, self.sleep = clock, sleep
+        self.tokens, self.last = self.BURST, None
+        self._lock = threading.Lock()
+
+    def take(self, max_wait=None):
+        max_wait = self.MAX_WAIT if max_wait is None else max_wait
+        with self._lock:
+            now = self.clock()
+            if self.last is not None:
+                self.tokens = min(self.BURST, self.tokens + (now - self.last) * self.RATE)
+            self.last = now
+            wait = max(0.0, (1 - self.tokens) / self.RATE)
+            if wait > max_wait + 1e-9:
+                raise Throttled("history budget")
+            self.tokens -= 1
+        if wait > 0:
+            self.sleep(wait)
+
+
+#: One per process: the hub keeps one bucket per app.
+BUDGET = HistoryBudget()
 
 
 # -- time ----------------------------------------------------------------------------------------
@@ -69,26 +126,33 @@ def _rng(*parts):
 
 # -- the guest-safe projection (plan §2.2) -------------------------------------------------------------
 
+def guest_controls_forbidden(a):
+    """Whether guests may never control ``a`` (its type, or the base contract it extends)."""
+    return bool({a.get("type"), a.get("extends")} & GUEST_CONTROL_FORBIDDEN)
+
+
 def guest_projection(view):
     out = {k: view[k] for k in ("rev", "units", "tz", "now", "unreachable") if k in view}
     out.update(role=GUEST, found=[], hub_incidents=[], appliances=[])
     for a in view["appliances"]:
-        if not a.get("guest_shared") or a["type"] in NEVER_GUEST or a.get("sensitivity", "normal") != "normal":
+        if not a.get("guest_shared") or a.get("sensitivity", "normal") != "normal":
             continue
         if a.get("removing") or (a.get("connector") or {}).get("state") not in ("bound", "stopped"):
             continue
         counts = {}
         for i in a.get("incidents") or ():
             counts[i["severity"]] = counts.get(i["severity"], 0) + 1
-        controls = {n: {k: v for k, v in c.items() if k not in ("cap_text", "force", "next_allowed_at")}
-                    for n, c in (a.get("controls") or {}).items() if c.get("guest")}
+        controls = {} if guest_controls_forbidden(a) else {
+            n: {k: v for k, v in c.items() if k not in ("cap_text", "force", "next_allowed_at")}
+            for n, c in (a.get("controls") or {}).items() if c.get("guest")}
         vendor = a.get("vendor") if (a.get("vendor") or {}).get("guest") else None
         out["appliances"].append({
-            "key": a["key"], "type": a["type"], "name": a["name"], "verdict": a["verdict"],
+            "key": a["key"], "type": a["type"], "extends": a.get("extends"), "name": a["name"], "verdict": a["verdict"],
             "guest_headline": labels.GUEST_HEADLINES.get(a["verdict"], "Working normally."),
             "values": a.get("values") or {}, "controls": controls, "incident_counts": counts,
             "connector": {"state": (a.get("connector") or {}).get("state")}, "source": a.get("source"),
             "vendor": vendor, "history": a.get("history") or {}, "guest_shared": True,
+            "history_access": a.get("history_access", True),
         })
     return out
 
@@ -102,8 +166,12 @@ def fixture_names():
 class FixtureHub:
     """A ``view`` from a fixture file, with deterministic history (tests and screenshots only)."""
 
-    def __init__(self, name, now=None):
+    def __init__(self, name, now=None, deny_history=(), throttle=()):
         self.name = name
+        #: Sensors the "hub" answers ``rate_limited`` for (the chart's "Try again" state; tests and shots).
+        self.throttle = frozenset(throttle or ())
+        #: Keys whose history the hub refuses (the history grant or the sharing was revoked; tests and shots).
+        self.deny_history = frozenset(deny_history or ())
         raw = json.loads((FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
         if raw.get("base"):
             base = json.loads((FIXTURE_DIR / f"{raw['base']}.json").read_text(encoding="utf-8"))
@@ -145,6 +213,8 @@ class FixtureHub:
             for ctl in (a.get("controls") or {}).values():
                 if ctl.get("next_allowed_at"):
                     ctl["next_allowed_at"] = t(ctl["next_allowed_at"])
+            if a["key"] in self.deny_history:
+                a["history_access"] = False
             apps.append(a)
         hub_incidents = json.loads(json.dumps(self.raw.get("hub_incidents", [])))
         for i in hub_incidents:
@@ -158,10 +228,16 @@ class FixtureHub:
 
     # -- history ------------------------------------------------------------------------------------
     def _appliance(self, key):
+        if key in self.deny_history:
+            raise NoAccess(key)
         for a in self.raw.get("appliances", ()):
             if a["key"] == key:
                 return a
         raise KeyError(key)
+
+    def can_history(self, a):
+        """True, False (refused) or None (can't tell now): the rev poll's history check."""
+        return a["key"] not in self.deny_history and a.get("history_access", True)
 
     def _gaps(self, a):
         return [(_parse_time(g[0], self.now), _parse_time(g[1], self.now)) for g in (a.get("history") or {}).get("gaps", ())]
@@ -169,6 +245,8 @@ class FixtureHub:
     def series(self, key, sensor, since, until, step):
         """``[[epoch, value|None], ...]`` every ``step`` seconds; ``None`` inside the fixture's gaps."""
         a = self._appliance(key)
+        if sensor in self.throttle:
+            raise Throttled(sensor)
         current = (a.get("values") or {}).get(sensor)
         if current is None or not isinstance(current[0], (int, float)) or isinstance(current[0], bool):
             return []
@@ -264,15 +342,46 @@ class FixtureHub:
 class LiveHub:
     """The hub through SDK 0.66's ``state`` and ``history`` (interim; ``view`` replaces it in 0.67)."""
 
-    def __init__(self, now=None):
+    def __init__(self, now=None, budget=None):
         from django.utils import timezone
 
         self.now = now or timezone.now()
+        self.budget = budget or BUDGET
 
     def _client(self):
         from bdh_sdk import appliances as ap
 
         return ap.client, ap.HubError
+
+    def _history(self, key, sensor, since, until, step=None, max_wait=None):
+        """One ``appliances.history`` call inside the budget; refusals mapped to NoAccess / Throttled."""
+        client, HubError = self._client()
+        self.budget.take(max_wait)
+        try:
+            return client.history(key, sensor, since, until, step=step)
+        except HubError as exc:
+            code = getattr(exc, "code", "error")
+            if code == "rate_limited":
+                raise Throttled(str(exc)) from None
+            if code in DENIED_CODES:
+                raise NoAccess(str(exc)) from None
+            raise HubUnavailable(str(exc)) from None
+
+    def can_history(self, a):
+        """A one-minute read of a sensor ``a`` reports: False if the hub refuses, None if it can't say now.
+
+        Spends one history token, only when the page has history on screen (the rev poll asks)."""
+        sensor = next((s for s in (a.get("values") or {}) if s != "online"), None)
+        if sensor is None:
+            return None
+        until = self.now.timestamp()
+        try:
+            self._history(a["key"], sensor, until - 60, until, max_wait=0)
+        except NoAccess:
+            return False
+        except (Throttled, HubUnavailable):
+            return None
+        return True
 
     def view(self, role=ADMIN):
         from bdh_sdk import units as hub_units
@@ -302,7 +411,8 @@ class LiveHub:
             online = (values.get("online") or {}).get("value")
             verdict = "good" if fresh and online else "unknown"
             apps.append({
-                "key": item["key"], "type": item.get("type") or "", "name": item.get("name") or "",
+                "key": item["key"], "type": item.get("type") or "", "extends": item.get("extends"),
+                "name": item.get("name") or "",
                 "verdict": verdict, "headline": "Working normally." if verdict == "good" else "",
                 "values": values, "connector": {"state": "bound"}, "controls": {}, "incidents": [],
                 "sensitivity": "normal", "guest_shared": False, "history": {},
@@ -312,11 +422,7 @@ class LiveHub:
                 "appliances": apps, "hub_incidents": [], "found": [], "unreachable": False}
 
     def series(self, key, sensor, since, until, step):
-        client, HubError = self._client()
-        try:
-            answer = client.history(key, sensor, since.timestamp(), until.timestamp(), step=step)
-        except HubError as exc:
-            raise HubUnavailable(str(exc)) from None
+        answer = self._history(key, sensor, since.timestamp(), until.timestamp(), step=step)
         points = answer.get("points") or []
         out, prev = [], None
         for t, v in points:
@@ -327,20 +433,12 @@ class LiveHub:
         return out
 
     def segments(self, key, sensor, since, until):
-        client, HubError = self._client()
-        try:
-            answer = client.history(key, sensor, since.timestamp(), until.timestamp())
-        except HubError as exc:
-            raise HubUnavailable(str(exc)) from None
+        answer = self._history(key, sensor, since.timestamp(), until.timestamp())
         return segments_from_points(answer.get("points") or [], since.timestamp(), until.timestamp(), FRESH_S)
 
     def feeds(self, key, since, until):
-        client, HubError = self._client()
-        try:
-            fed = client.history(key, "last_fed_at", since.timestamp(), until.timestamp()).get("points") or []
-            portions = client.history(key, "last_fed_portions", since.timestamp(), until.timestamp()).get("points") or []
-        except HubError as exc:
-            raise HubUnavailable(str(exc)) from None
+        fed = self._history(key, "last_fed_at", since.timestamp(), until.timestamp()).get("points") or []
+        portions = self._history(key, "last_fed_portions", since.timestamp(), until.timestamp()).get("points") or []
         return pair_feeds(fed, portions)
 
     def action(self, op, **kwargs):
@@ -390,6 +488,8 @@ def for_request(request=None):
     """The data source for this request: a fixture only when a test or the shot server set one."""
     name = getattr(request, "bdh_fixture", None) if request is not None else None
     now = getattr(request, "bdh_now", None) if request is not None else None
+    deny = getattr(request, "bdh_deny_history", ()) if request is not None else ()
+    throttle = getattr(request, "bdh_throttle", ()) if request is not None else ()
     if not name:
         try:
             from django.conf import settings
@@ -398,5 +498,5 @@ def for_request(request=None):
         except Exception:  # noqa: BLE001
             name = None
     if name:
-        return FixtureHub(name, now=now)
+        return FixtureHub(name, now=now, deny_history=deny, throttle=throttle)
     return LiveHub(now=now)

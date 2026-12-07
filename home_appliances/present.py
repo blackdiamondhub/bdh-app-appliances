@@ -4,12 +4,14 @@ Everything a template shows comes through here, so the rules (no sensor keys,
 "—" for unknown, hub units, hub time, the hub's verdict words) live in one
 place and the tests can check them over every fixture.
 """
+import json
+import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from bdh_sdk import units as hub_units
 
-from . import labels
+from . import hubdata, labels
 
 ADMIN, GUEST = "admin", "guest"
 DASH = "—"
@@ -86,6 +88,8 @@ def value_parts(contract, sensor, value, u, tz=None):
         if sensor == "working_mode":
             return labels.WORKING_MODE_WORDS.get(value, labels.words(value)), ""
         return labels.words(value), ""
+    if sensor == "setpoint" and isinstance(value, (int, float)):
+        return setpoint_parts(value, u)
     if kind == "temp":
         return _num(u.t(value)), u.temp_unit
     if kind == "delta":
@@ -108,6 +112,34 @@ def value_parts(contract, sensor, value, u, tz=None):
     if isinstance(kind, str) and kind.startswith(" "):
         return _num(value), kind
     return _num(value, 1 if abs(value) < 10 and value != int(value) else 0), ""
+
+
+def setpoint_parts(celsius, u):
+    """A set point (°C on the wire) as the stepper shows it: whole °F, or °C to the heater's 0.5 grid.
+
+    The one formatter for set points (facts, the stepper, overrides, changes), so a value never reads
+    differently in two places, and never as a whole °C the heater wasn't set to."""
+    if u.imperial:
+        return str(math.floor(celsius * 9 / 5 + 32 + 0.5)), u.temp_unit
+    half = math.floor(celsius * 2 + 0.5) / 2
+    return (str(int(half)) if half == int(half) else f"{half:.1f}"), u.temp_unit
+
+
+def setpoint_stops(lo, hi, step, u):
+    """``[[celsius, text], ...]``: the grid values a stepper tap moves between, each with a different text.
+
+    In °F two 0.5 °C grid values can print as the same whole degree (47.5 and 48 °C are both 118 °F): a tap
+    onto the second would change nothing on screen, so only the one nearest its printed degree is a stop."""
+    n = int(round((hi - lo) / step))
+    best = {}
+    for i in range(n + 1):
+        c = lo + i * step
+        v, unit = setpoint_parts(c, u)
+        exact = c * 9 / 5 + 32 if u.imperial else c
+        miss = abs(exact - float(v))
+        if v not in best or miss < best[v][0]:
+            best[v] = (miss, c, v + unit)
+    return sorted([c, text] for _miss, c, text in best.values())
 
 
 def value_text(contract, sensor, value, u, tz=None):
@@ -465,7 +497,10 @@ def incident_row(i, tz, now):
         "icon": "maint" if sev == "maintenance" else labels.VERDICT_ICON.get(sev, "check"),
         "title": i.get("title") or i.get("headline") or "", "headline": i.get("headline") or "",
         "text": i.get("text") or "", "steps": list(i.get("steps") or ()), "due": i.get("due_text") or "",
-        "guide": i.get("guide"), "ackable": bool(i.get("ackable", True)) and not i.get("acknowledged_at"),
+        # The hub acks a whole family only when the caller sees every child (plan §2.3), so a family with a
+        # child only on the hub is never offered here, whatever "ackable" says (defence in depth).
+        "guide": i.get("guide"), "ackable": bool(i.get("ackable", True)) and not i.get("acknowledged_at")
+        and not i.get("hidden_count"),
         "acked": "", "hidden": [],
     }
     if i.get("acknowledged_at"):
@@ -563,7 +598,6 @@ def controls(a, view, u, tz, role, unreachable=False):
     out = {"enabled": enabled, "note": None if enabled else _note(state, a, meta["noun"]), "rows": [],
            "override": None, "stay": a.get("stay") if enabled and role == ADMIN else "",
            "force_text": a.get("force_text", "") if role == ADMIN else "", "key": a["key"]}
-    now = view["now"]
     if t == "water_heater/1":
         mode = _val(a, "mode_setting") or _val(a, "mode")
         if "mode" in ctls:
@@ -582,6 +616,7 @@ def controls(a, view, u, tz, role, unreachable=False):
                 "name": "setpoint", "kind": "stepper", "label": "Temperature",
                 "value": sp, "text": value_text(t, "setpoint", sp, u), "lo": grid["lo"], "hi": grid["hi"],
                 "step": grid["step"], "imperial": u.imperial, "unit": u.temp_unit,
+                "stops": json.dumps(setpoint_stops(grid["lo"], grid["hi"], grid["step"], u), ensure_ascii=False),
                 "scald": f"Scald risk above {u.temp_text(49)}", "scald_c": 49,
                 **_limits(c, enabled, role, tz, "temperature"),
             })
@@ -622,7 +657,6 @@ def controls(a, view, u, tz, role, unreachable=False):
 def about(a, view, tz, role):
     if role != ADMIN:
         return None
-    t = _base_type(a)
     ident = []
     for f in a.get("identity") or ():
         ident.append(f["value"])
@@ -634,10 +668,11 @@ def about(a, view, tz, role):
         out["lines"].append({"text": text, "link": connectors_link(a, "Mapping and control in Settings → Connectors ›")})
     elif conn.get("state") == "none":
         out["lines"].append({"text": "No connector.", "link": connectors_link(a, "Connect it in Settings → Connectors ›")})
-    if t in ("water_heater/1",) or a.get("sensitivity", "normal") != "normal":
-        out["lines"].append({"text": f"Not shown to guests: the {labels.TYPES.get(t, {}).get('title', 'appliance').lower()} is never shared."})
+    if a.get("sensitivity", "normal") != "normal":
+        out["lines"].append({"text": "Not shown to guests: it's marked sensitive."})
     elif a.get("guest_shared"):
-        out["lines"].append({"text": "Shown to guests.", "link": connectors_link(a, "Change in Settings → Connectors ›")})
+        text = "Shown to guests. They can't change it." if hubdata.guest_controls_forbidden(a) else "Shown to guests."
+        out["lines"].append({"text": text, "link": connectors_link(a, "Change in Settings → Connectors ›")})
     else:
         out["lines"].append({"text": "Not shown to guests.", "link": connectors_link(a, "Change in Settings → Connectors ›")})
     now = view["now"]

@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 
 NOT_YET = ("Changes from this app need a hub update that isn't installed yet. "
            "Use Appliances on the hub's menu for now.")
+NO_HISTORY = "History isn't available here anymore."
 
 
 def _role(request):
@@ -79,7 +80,7 @@ def index(request):
 @require_GET
 def detail(request, key):
     role = _role(request)
-    hub, view = _view(request, role)
+    _hub, view = _view(request, role)
     if view is None:
         ctx = _base(request, view, role)
         ctx.update(down=True, ov=None)
@@ -89,21 +90,15 @@ def detail(request, key):
     range_key = request.GET.get("range", "24h")
     if range_key not in charts.RANGES:
         range_key = "24h"
-    rendered = []
-    if d["charts"]:
-        try:
-            outs = {o["id"]: o for o in charts.render_all(hub, a, view, range_key, 820)}
-        except hubdata.HubUnavailable:
-            outs = {}
-        for ch in d["charts"]:
-            out = outs.get(ch["id"])
-            rendered.append({"id": ch["id"], "title": ch["title"], "out": out,
-                             "points": charts.points_json(out["points"]) if out else "[]"})
+    # Charts are drawn by api/chart at the page's real width once History is on screen, so a page load
+    # spends the hub's history budget once (not once here and again for the real width).
+    rendered = [{"id": ch["id"], "title": ch["title"]} for ch in d["charts"]]
     ctx = _base(request, view, role)
     tab = request.GET.get("tab", "now")
     if tab not in ("now", "history", "changes") or (tab == "changes" and role != ADMIN):
         tab = "now"
-    ctx.update(d=d, a=a, charts=rendered, range=range_key, tab=tab,
+    ctx.update(d=d, a=a, charts=rendered, range=range_key, tab=tab, history_denied=a.get("history_access") is False,
+               no_history=NO_HISTORY,
                ranges=[{"key": k, "title": t, "sel": k == range_key} for k, t, _s, _st in present.ranges()])
     return render(request, "home_appliances/detail.html", ctx)
 
@@ -145,10 +140,22 @@ def details(request, key):
     return render(request, "home_appliances/details.html", ctx)
 
 
+def _geometry(request, width):
+    """The plot edges the page's drawn charts use (``x0``, ``x1``), so one redrawn chart lines up with them."""
+    try:
+        x0, x1 = float(request.GET["x0"]), float(request.GET["x1"])
+    except (KeyError, ValueError):
+        return None
+    return {"x0": x0, "x1": x1} if 0 <= x0 < x1 <= width else None
+
+
 @require_GET
 def chart(request, key):
     """Every chart at the page's real width, on one shared plot width (JSON, so the page swaps them in place):
-    ``{"charts": [{"id", "svg", "points", "empty", "note"}]}``; with ``id``, that chart's fields at the top level too."""
+    ``{"charts": [{"id", "svg", "points", "empty", "retry", "note"}]}``. With ``id`` only that chart is drawn
+    (the page's "Try again"), on the ``x0``/``x1`` edges given, and its fields are at the top level too.
+
+    403 ``{"state": "no_access"}`` when the hub refuses this appliance's history: the page drops every chart."""
     role = _role(request)
     hub, view = _view(request, role)
     if view is None:
@@ -162,14 +169,22 @@ def chart(request, key):
     if range_key not in charts.RANGES:
         return JsonResponse({"error": "Unknown range."}, status=400)
     try:
-        width = int(request.GET.get("w", "820"))
+        width = max(280, min(int(request.GET.get("w", "820")), 1920))
     except ValueError:
         width = 820
+    if a.get("history_access") is False:
+        return JsonResponse({"state": "no_access", "error": NO_HISTORY}, status=403)
     try:
-        outs = charts.render_all(hub, a, view, range_key, width, phone=_phone(request))
+        if chart_id:
+            outs = [charts.render_one(hub, a, view, chart_id, range_key, width, _phone(request),
+                                      _geometry(request, width))]
+        else:
+            outs = charts.render_all(hub, a, view, range_key, width, phone=_phone(request))
+    except hubdata.NoAccess:
+        return JsonResponse({"state": "no_access", "error": NO_HISTORY}, status=403)
     except hubdata.HubUnavailable:
         return JsonResponse({"error": "Can't reach the hub right now."}, status=503)
-    items = [{"id": o["id"], "svg": o["svg"], "points": o["points"], "empty": o["empty"],
+    items = [{"id": o["id"], "svg": o["svg"], "points": o["points"], "empty": o["empty"], "retry": o.get("retry", False),
               "note": o["note"] or (f"{o['band_title']} below" if o["band_title"] else "")} for o in outs]
     body = {"charts": items}
     if chart_id:
@@ -179,12 +194,31 @@ def chart(request, key):
 
 @require_GET
 def rev(request):
-    """The view's revision, for the page's poll (5 s while visible; ux §3.1)."""
+    """The view's revision, for the page's poll (5 s while visible; ux §3.1), plus what the page needs to
+    drop data at once when access goes (a denial is never deferred, even mid-interaction):
+
+    - ``role``: the hub's role for this visitor now. A page drawn for an admin drops everything when it
+      reads ``guest`` (signed out).
+    - with ``key``: ``access.read`` is False once that appliance left this visitor's view (sharing or the
+      app's read grant revoked); with ``h=1`` (history on screen) ``access.history`` is False once the hub
+      refuses its history. ``None`` means "can't tell right now", never a denial.
+    """
     role = _role(request)
-    _hub, view = _view(request, role)
+    hub, view = _view(request, role)
     if view is None:
-        return JsonResponse({"rev": None, "unreachable": True})
-    return JsonResponse({"rev": view.get("rev"), "unreachable": bool(view.get("unreachable"))})
+        return JsonResponse({"rev": None, "unreachable": True, "role": role})
+    body = {"rev": view.get("rev"), "unreachable": bool(view.get("unreachable")), "role": role}
+    key = request.GET.get("key")
+    if key:
+        a = present.find(view, key)
+        if a is None:
+            body["access"] = {"read": False, "history": False}
+        else:
+            body["access"] = {"read": True}
+            if request.GET.get("h") == "1":
+                body["access"]["history"] = (False if a.get("history_access") is False
+                                             else hub.can_history(a))
+    return JsonResponse(body)
 
 
 @require_POST

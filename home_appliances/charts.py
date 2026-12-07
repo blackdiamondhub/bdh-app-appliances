@@ -14,7 +14,7 @@ from html import escape
 
 from bdh_sdk import units as hub_units
 
-from . import labels, present
+from . import hubdata, labels, present
 
 #: The curated charts per type (ux §4): id, title, lines [(sensor | [fallbacks], label)], band sensor.
 CHARTS = {
@@ -305,11 +305,28 @@ def _scales(series):
 
 
 def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None):
-    """``{"svg", "points", "title", "aria", "empty", "note", "x0", "x1"}`` for one chart of appliance ``a``.
+    """``{"svg", "points", "title", "aria", "empty", "retry", "note", "x0", "x1"}`` for one chart of ``a``.
 
     ``geometry`` (``{"x0", "x1"}``) forces the plot's left and right edges, so stacked charts line up
-    (``render_all``). A chart with nothing to draw is ``empty`` with a one-line ``note`` and no SVG.
+    (``render_all``). A chart with nothing to draw is ``empty`` with a one-line ``note`` and no SVG; one the
+    hub's history budget refused right now is also ``retry`` ("No data right now", "Try again"). A refusal
+    (:class:`hubdata.NoAccess`) is never drawn around: it propagates, and the page drops its history.
     """
+    try:
+        return _render(hub, a, view, chart_id, range_key, width, phone, geometry)
+    except hubdata.Throttled:
+        spec = _spec(present._base_type(a), chart_id)
+        return {"svg": "", "points": [], "title": spec["title"], "aria": f"{spec['title']}: no data right now",
+                "band_title": "", "empty": True, "retry": True, "note": "No data right now", "x0": None, "x1": None}
+
+
+def _reported(a, sensors):
+    """The sensors of ``sensors`` that ``a`` reports, in order: the hub is only asked for those (budget)."""
+    values = a.get("values") or {}
+    return [s for s in sensors if s in values]
+
+
+def _render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None):
     contract = present._base_type(a)
     spec = _spec(contract, chart_id)
     title_r, span, step = RANGES[range_key]
@@ -327,7 +344,7 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
     else:
         for sensors, lbl in spec["lines"]:
             raw, chosen = [], sensors[0]
-            for s in sensors:
+            for s in _reported(a, sensors):
                 raw = hub.series(a["key"], s, since, until, step)
                 if raw:
                     chosen = s
@@ -343,7 +360,8 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
     if (feeds is not None and not feeds) or (feeds is None and not series):
         what = "feeds" if feeds is not None else "data"
         return {"svg": "", "points": [], "title": spec["title"], "aria": f"{spec['title']}, last {title_r}: no {what}",
-                "band_title": "", "empty": True, "note": f"No {what} in the last {title_r}", "x0": None, "x1": None}
+                "band_title": "", "empty": True, "retry": False, "note": f"No {what} in the last {title_r}",
+                "x0": None, "x1": None}
     scales = _scales(series) if series else []
     f = _frame(width, plot_h, phone)
     gaps = _gaps(series[0], until.timestamp()) if series else []
@@ -525,7 +543,8 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
                      f'font-size="{f["axis_font"]}">{escape(_tick_label(tick, range_key, tz))}</text>')
     parts.append(f'<line class="axl" x1="{f["x0"]}" x2="{f["x1"]}" y1="{y_bot}" y2="{y_bot}"/>')
     if band:
-        segs = hub.segments(a["key"], band, since, until)
+        segs = hub.segments(a["key"], band, since, until) if _reported(a, [band]) else [
+            [since.timestamp(), until.timestamp(), None]]
         parts.append(_band_svg(segs, since, until, f, band_y, band_h, band, phone))
         aria += f", with {_band_title(band).lower()} below"
     parts.append(f'<line class="xh" x1="0" x2="0" y1="{y_top}" y2="{y_bot}" visibility="hidden"/>')
@@ -533,7 +552,7 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
            f'viewBox="0 0 {width} {height}" role="img" aria-label="{escape(aria)}" '
            f'data-x0="{f["x0"]}" data-x1="{f["x1"]}">' + "".join(parts) + "</svg>")
     return {"svg": svg, "points": points, "title": spec["title"], "aria": aria,
-            "band_title": _band_title(band) if band else "", "empty": False, "note": "",
+            "band_title": _band_title(band) if band else "", "empty": False, "retry": False, "note": "",
             "x0": f["x0"], "x1": f["x1"]}
 
 
@@ -568,7 +587,10 @@ def gap_tags(spans, x0, x1, font):
 
 
 class _Memo:
-    """The hub's history calls, each made once per page (``render_all`` draws every chart twice)."""
+    """The hub's history calls, each made once per request (``render_all`` draws every chart twice).
+
+    A refusal is remembered too, so the second pass doesn't spend budget asking again. Lives for one
+    request only: nothing read for one visitor is ever served to another."""
 
     def __init__(self, hub):
         self.hub, self.seen = hub, {}
@@ -576,8 +598,14 @@ class _Memo:
     def _get(self, name, *args):
         key = (name,) + args
         if key not in self.seen:
-            self.seen[key] = getattr(self.hub, name)(*args)
-        return self.seen[key]
+            try:
+                self.seen[key] = (True, getattr(self.hub, name)(*args))
+            except (hubdata.Throttled, hubdata.NoAccess) as exc:
+                self.seen[key] = (False, exc)
+        ok, value = self.seen[key]
+        if not ok:
+            raise value
+        return value
 
     def series(self, *args):
         return self._get("series", *args)
@@ -606,6 +634,13 @@ def render_all(hub, a, view, range_key, width, phone=False):
     return out
 
 
+def render_one(hub, a, view, chart_id, range_key, width, phone=False, geometry=None):
+    """One chart (the page's "Try again"), on the plot edges the page's other charts use."""
+    out = render(_Memo(hub), a, view, chart_id, range_key, width, phone, geometry=geometry)
+    out["id"] = chart_id
+    return out
+
+
 def _day_words(ts, tz):
     local = datetime.fromtimestamp(ts, dt_timezone.utc).astimezone(tz)
     return f"{local:%a} {local:%b} {local.day}"
@@ -619,7 +654,10 @@ def sparkline(hub, a, view, sensor):
     """A 24 h trend path for the card (wall only; no axis). ``None`` when there's nothing to draw."""
     until = view["now"]
     since = until - timedelta(hours=24)
-    pts = hub.series(a["key"], sensor, since, until, 900)
+    try:
+        pts = hub.series(a["key"], sensor, since, until, 900)
+    except (hubdata.Throttled, hubdata.NoAccess):
+        return None
     vals = [v for _, v in pts if v is not None]
     if len(vals) < 2:
         return None

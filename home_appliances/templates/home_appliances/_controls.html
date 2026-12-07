@@ -21,7 +21,7 @@
     </div>
     {% elif r.kind == "stepper" %}
     <div class="ha-lbl" id="ha-l-{{ r.name }}">{{ r.label }}</div>
-    <div class="ha-stepper" role="group" aria-labelledby="ha-l-{{ r.name }}" data-value="{{ r.value|default_if_none:'' }}" data-lo="{{ r.lo }}" data-hi="{{ r.hi }}" data-step="{{ r.step }}" data-imperial="{% if r.imperial %}1{% else %}0{% endif %}" data-scald="{{ r.scald_c }}">
+    <div class="ha-stepper" role="group" aria-labelledby="ha-l-{{ r.name }}" data-value="{{ r.value|default_if_none:'' }}" data-lo="{{ r.lo }}" data-hi="{{ r.hi }}" data-step="{{ r.step }}" data-imperial="{% if r.imperial %}1{% else %}0{% endif %}" data-unit="{{ r.unit }}" data-stops="{{ r.stops }}" data-scald="{{ r.scald_c }}">
       <button type="button" class="ha-btn" data-step-dir="-1" aria-label="Lower"{% if not k.enabled or r.cap %} disabled{% endif %}>−</button>
       <span class="ha-val" aria-live="polite">{{ r.text }}</span>
       <button type="button" class="ha-btn" data-step-dir="1" aria-label="Higher"{% if not k.enabled or r.cap %} disabled{% endif %}>+</button>

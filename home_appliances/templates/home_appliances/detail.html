@@ -6,7 +6,7 @@
 {% block content %}
 {% include "home_appliances/_icons.html" %}
 {% with c=d.card %}
-<main class="ha-app ha-detail" data-tab-sel="{{ tab }}" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}"
+<main class="ha-app ha-detail" data-tab-sel="{{ tab }}" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}"
       data-chart-url="{% url 'home_appliances_chart' c.key %}" data-action-url="{% url 'home_appliances_action' %}" data-key="{{ c.key }}">
   <h1 class="visually-hidden">{{ c.name }}</h1>
   <a class="ha-back" href="{% url 'home_appliances_index' %}">‹ All appliances</a>
@@ -61,17 +61,21 @@
       <section class="ha-panel ha-history" data-tab="history" aria-label="History">
         <div class="ha-hhead">
           <h3>History</h3>
-          <div class="ha-chips" role="radiogroup" aria-label="Range">
+          {% if not history_denied %}<div class="ha-chips" role="radiogroup" aria-label="Range">
             {% for r in ranges %}<a class="ha-chip{% if r.sel %} ha-sel{% endif %}" role="radio" aria-checked="{% if r.sel %}true{% else %}false{% endif %}" href="?range={{ r.key }}&amp;tab=history" data-ha-range="{{ r.key }}">{{ r.title }}</a>{% endfor %}
-          </div>
+          </div>{% endif %}
         </div>
+        {% if history_denied %}
+        <p class="ha-noaccess-line" role="status">{{ no_history }}</p>
+        {% else %}
         {% for ch in charts %}
-        <figure class="ha-chartbox{% if ch.out.empty %} ha-chart-empty{% endif %}" data-chart="{{ ch.id }}">
-          <figcaption class="ha-ctitle">{{ ch.title }}<span class="ha-muted ha-cnote">{% if ch.out.empty %} · {{ ch.out.note }}{% elif ch.out.band_title %} · {{ ch.out.band_title }} below{% endif %}</span></figcaption>
+        <figure class="ha-chartbox ha-chart-loading" data-chart="{{ ch.id }}">
+          <figcaption class="ha-ctitle"><span>{{ ch.title }}<span class="ha-muted ha-cnote"> · Loading</span></span><button type="button" class="ha-btn ha-btn-ghost ha-retry" data-ha-chart-retry hidden>Try again</button></figcaption>
           <div class="ha-readout" aria-live="polite"></div>
-          <div class="ha-svg" data-points="{{ ch.points }}">{% if ch.out %}{{ ch.out.svg|safe }}{% else %}<p class="ha-muted">Can't load history right now.</p>{% endif %}</div>
+          <div class="ha-svg" data-points="[]"></div>
         </figure>
         {% endfor %}
+        {% endif %}
       </section>
       {% endif %}
 

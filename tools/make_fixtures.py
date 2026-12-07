@@ -165,7 +165,10 @@ FIXTURES = {
     "found_one": fx([HP1, HP2], found=[{"connector": "Arctic", "count": 1}]),
     "incident_family_hidden_child": fx([variant(HP2, incidents=[dict(HP2["incidents"][0],
                                                                      hidden_text="1 more alert about this is only on the hub.",
-                                                                     hidden_count=1, hidden_at="-90m")])]),
+                                                                     hidden_count=1, hidden_at="-90m",
+                                                                     # The hub refuses to ack a family with a child
+                                                                     # the caller can't see (plan §2.3).
+                                                                     ackable=False)])]),
     "incident_history_only": fx([variant(HP1, verdict="check", headline="Some history is missing.", incidents=[{
         "id": 402, "severity": "check", "title": "History is missing for 2 hours",
         "text": "The hub didn't get readings from 10:00 PM to midnight.", "opened_at": "-12h", "ackable": True}])]),
@@ -198,6 +201,10 @@ FIXTURES = {
     "vendor_link": fx([LIGHTS, variant(FEEDER, vendor=dict(FEEDER["vendor"], guest=True), verdict="good",
                                        headline="Working normally.", values=dict(FEEDER["values"], food_low=[False, "-6m"]))]),
     "imperial": dict(fx([HP1, HEATER, LIGHTS]), units="imperial"),
+    # The admin shares the Rheem connector with guests: guests see the heater (and its history) but never get a
+    # control, even with every control marked for guests (the hub's hard rule for water_heater/1).
+    "guest_heater": fx([variant(HEATER, guest_shared=True, controls={
+        n: dict(c, guest=True) for n, c in HEATER["controls"].items()}), LIGHTS]),
 }
 
 
@@ -206,7 +213,7 @@ def main():
     for old in OUT.glob("*.json"):
         old.unlink()
     for name, data in FIXTURES.items():
-        (OUT / f"{name}.json").write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        (OUT / f"{name}.json").write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {len(FIXTURES)} fixtures to {OUT}")
 
 

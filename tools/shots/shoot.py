@@ -5,6 +5,7 @@
 Writes PNGs plus ``sweep.json``; exits 1 if the sweep finds overflow, small targets or console errors.
 """
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -64,6 +65,12 @@ SHOTS = [
     ("urgent-unshared-guest", "", "fx=urgent_unshared&as=guest", [WALL], None),
     ("hub-incident", "", "fx=hub_incident", [WALL], None),
     ("history-only", "a/arctic-hp1/", "fx=incident_history_only", [PHONE], None),
+    # Review round 1: a chart over the hub's history budget ("Try again"), and history refused at load.
+    ("hp1-retry", "a/arctic-hp1/", "fx=sp_like&throttle=cop", [WALL, PHONE], None),
+    ("hp1-retry-phone-history", "a/arctic-hp1/", "fx=sp_like&throttle=cop&tab=history", [PHONE], None),
+    ("hp1-noaccess", "a/arctic-hp1/", "fx=sp_like&deny=arctic-hp1", [WALL], None),
+    ("heater-guest", "a/rheem-wh/", "fx=guest_heater&as=guest", [WALL, PHONE], None),
+    ("heater-guest-history", "a/rheem-wh/", "fx=guest_heater&as=guest&tab=history", [PHONE], None),
 ]
 
 SWEEP_PAGES = [("overview", "", "fx=sp_like"), ("heater", "a/rheem-wh/", "fx=sp_like"),
@@ -113,6 +120,9 @@ def main():
         for name, path, query, sizes, action in SHOTS:
             for w, h in sizes:
                 ctx = browser.new_context(viewport={"width": w, "height": h})
+                throttle = re.search(r"(?:^|&)throttle=([^&]+)", query)
+                if throttle:  # the chart fetches are separate requests; this context's cookie reaches them
+                    ctx.add_cookies([{"name": "shot_throttle", "value": throttle.group(1), "url": BASE}])
                 page = ctx.new_page()
                 errors = []
                 page.on("console", lambda m, errors=errors: m.type == "error" and errors.append(m.text))

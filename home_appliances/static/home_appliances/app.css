@@ -222,6 +222,13 @@ body.ha-body.theme-night .ha-override .ha-primary { background: var(--accent2); 
 .ha-chart-empty .ha-readout, .ha-chart-empty .ha-svg { display: none; }
 .ha-chart-empty .ha-ctitle { min-height: 48px; display: flex; align-items: center; }
 .ha-cnote { font-weight: 400; white-space: pre-wrap; } /* keeps the space before the dot in a flex title */
+/* Before the first draw: the title row only, at the height the chart will take, so the page doesn't jump. */
+.ha-chart-loading .ha-svg { min-height: 230px; }
+/* A chart the hub's history budget refused right now: one row, "No data right now" plus Try again. */
+.ha-chartbox .ha-ctitle { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ha-retry { min-height: 48px; }
+/* Access gone (history refused, sharing revoked, signed out): the data is removed, one plain line stays. */
+.ha-noaccess-line { min-height: 48px; display: flex; align-items: center; color: var(--muted); font-size: 17px; margin: 6px 0 0; }
 .ha-chart .bar { fill: var(--accent); }
 .ha-chart .bar.unk { fill: var(--dim); }
 .ha-chart .xh { stroke: var(--text); stroke-width: 1.5; stroke-dasharray: 3 3; }
@@ -253,6 +260,7 @@ table.ha-changes td.ha-r { white-space: nowrap; }
 .ha-down .ha-ic { width: 44px; height: 44px; color: var(--amber-text); }
 .ha-down .ha-empty-big { margin: 0 !important; }
 .ha-down .ha-btn { min-height: 48px; margin-top: 14px; }
+a.ha-btn.ha-back-btn { display: inline-flex; align-items: center; text-decoration: none; }
 /* "Since 8:57 AM · 1 more alert about this on the hub ›" under an incident (ux finding 16). */
 .ha-hidden-line { font-size: 16px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; }
 .ha-hidden-line .ha-link { font-size: 16px; }

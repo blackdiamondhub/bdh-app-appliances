@@ -26,36 +26,109 @@
       var tab = a.getAttribute("data-ha-tab");
       main.setAttribute("data-tab-sel", tab);
       $$("[data-ha-tab]").forEach(function (b) { b.setAttribute("aria-selected", b === a ? "true" : "false"); });
-      if (tab === "history") refetchCharts();
     });
   });
+
+  /* ---- losing access: drop the data at once, whatever the user is doing (a denial is never deferred) ---- */
+  var denied = false;
+  function escapeText(t) { var d = document.createElement("div"); d.textContent = t; return d.innerHTML; }
+  /* The hub stopped giving this visitor the history: every chart, its points and the readout go. */
+  function denyHistory() {
+    var panel = $(".ha-history");
+    chartUrl = null;
+    if (!panel || $(".ha-noaccess-line", panel)) return;
+    $$(".ha-chartbox", panel).forEach(function (box) { box.parentNode.removeChild(box); });
+    var chips = $(".ha-chips", panel); if (chips) chips.parentNode.removeChild(chips);
+    var p = document.createElement("p");
+    p.className = "ha-noaccess-line"; p.setAttribute("role", "status");
+    p.textContent = "History isn't available here anymore.";
+    panel.appendChild(p);
+  }
+  /* The page itself is no longer for this visitor (signed out, sharing or the app's grant revoked). */
+  function denyAll(signedOut) {
+    if (denied) return;
+    denied = true; chartUrl = null; staged = false; sheetOpen = false;
+    clearInterval(timer); timer = null;
+    var back = main.getAttribute("data-index-url") || "./";
+    main.removeAttribute("data-key");
+    main.innerHTML = '<section class="ha-down ha-noaccess" role="status">' +
+      '<p class="ha-empty-big">' + (signedOut ? "You're signed out." : "This isn't available to you anymore.") + "</p>" +
+      '<a class="ha-btn ha-back-btn" href="' + escapeText(back) + '">Back to Appliances</a></section>';
+  }
+  /* 401/403/404, a redirect (to sign-in) or a page that isn't our JSON: the proxy or the app said no. */
+  function refused(r) {
+    if (r.status === 401 || r.status === 403 || r.status === 404) return true;
+    if (r.redirected) return true;
+    var ct = r.headers.get("content-type") || "";
+    return r.ok && ct.indexOf("application/json") < 0;
+  }
 
   /* ---- charts ---- */
   var chartUrl = main.getAttribute("data-chart-url");
   var range = (function () { var s = $(".ha-chip.ha-sel[data-ha-range]"); return s ? s.getAttribute("data-ha-range") : "24h"; })();
+  var chartSeq = 0, lastAsk = "", chartTimer = null;
+  function historyShown() {
+    var panel = $(".ha-history");
+    return !!panel && !document.hidden && panel.getClientRects().length > 0;
+  }
+  function drawn() { return $$(".ha-chartbox .ha-svg svg").length > 0; }
 
-  /* All charts in one request, so the server can put them on one plot width (times line up down the stack). */
-  function refetchCharts() {
-    var boxes = $$(".ha-chartbox[data-chart]");
-    if (!chartUrl || !boxes.length) return;
-    var w = Math.round(boxes[0].getBoundingClientRect().width);
-    if (w < 50) return;
-    var q = "?range=" + encodeURIComponent(range) + "&w=" + w + "&phone=" + (phone() ? 1 : 0);
-    fetch(chartUrl + q, { credentials: "same-origin" }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
-      if (!j || !j.charts) return;
-      j.charts.forEach(function (c) {
-        var box = $('.ha-chartbox[data-chart="' + c.id + '"]');
-        if (!box) return;
-        var holder = $(".ha-svg", box), note = $(".ha-cnote", box);
-        box.classList.toggle("ha-chart-empty", !!c.empty);
-        if (note) note.textContent = c.note ? " · " + c.note : "";
-        holder.innerHTML = c.svg || "";
-        holder.setAttribute("data-points", JSON.stringify(c.points || []));
-        $(".ha-readout", box).textContent = "";
-      });
+  function fill(box, c) {
+    var holder = $(".ha-svg", box), note = $(".ha-cnote", box), retry = $("[data-ha-chart-retry]", box);
+    box.classList.remove("ha-chart-loading");
+    box.classList.toggle("ha-chart-empty", !!c.empty);
+    if (note) note.textContent = c.note ? " · " + c.note : "";
+    if (retry) retry.hidden = !c.retry;
+    holder.innerHTML = c.svg || "";
+    holder.setAttribute("data-points", JSON.stringify(c.points || []));
+    $(".ha-readout", box).textContent = "";
+  }
+  function chartFetch(q, onCharts) {
+    var seq = ++chartSeq;
+    return fetch(chartUrl + q, { credentials: "same-origin" }).then(function (r) {
+      if (refused(r)) {
+        if (r.status === 404) denyAll(false); else denyHistory();
+        return null;
+      }
+      return r.ok ? r.json() : null;
+    }).then(function (j) {
+      if (!j || !j.charts || seq !== chartSeq || denied || !chartUrl) return;  /* an older answer: drop it */
+      onCharts(j.charts);
     }).catch(function () {});
   }
+  /* All charts in one request, so the server puts them on one plot width (times line up down the stack).
+     Only when History is on screen, and not again for the same range and width (the hub's history budget). */
+  function refetchCharts(force) {
+    clearTimeout(chartTimer);
+    chartTimer = setTimeout(function () {
+      var boxes = $$(".ha-chartbox[data-chart]");
+      if (!chartUrl || !boxes.length || !historyShown()) return;
+      var w = Math.round(boxes[0].getBoundingClientRect().width);
+      if (w < 50) return;
+      var q = "?range=" + encodeURIComponent(range) + "&w=" + w + "&phone=" + (phone() ? 1 : 0);
+      if (!force && q === lastAsk) return;
+      lastAsk = q;
+      chartFetch(q, function (list) {
+        list.forEach(function (c) { var box = $('.ha-chartbox[data-chart="' + c.id + '"]'); if (box) fill(box, c); });
+      });
+    }, 120);
+  }
+  /* "Try again" on one chart: just that chart, on the edges the drawn charts use. */
+  main.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-ha-chart-retry]");
+    if (!b || !chartUrl) return;
+    var box = b.closest(".ha-chartbox"), other = $(".ha-chartbox .ha-svg svg[data-x0]");
+    var w = Math.round(box.getBoundingClientRect().width);
+    var q = "?range=" + encodeURIComponent(range) + "&w=" + w + "&phone=" + (phone() ? 1 : 0) +
+      "&id=" + encodeURIComponent(box.getAttribute("data-chart"));
+    if (other) q += "&x0=" + other.getAttribute("data-x0") + "&x1=" + other.getAttribute("data-x1");
+    b.disabled = true;
+    chartFetch(q, function (list) { if (list[0]) fill(box, list[0]); }).then(function () { b.disabled = false; });
+  });
 
+  $$("[data-ha-tab]").forEach(function (a) {
+    a.addEventListener("click", function () { if (a.getAttribute("data-ha-tab") === "history") refetchCharts(); });
+  });
   $$("[data-ha-range]").forEach(function (a) {
     a.addEventListener("click", function (e) {
       e.preventDefault();
@@ -71,7 +144,7 @@
     clearTimeout(rt);
     rt = setTimeout(function () { if (Math.abs(window.innerWidth - lastW) > 40) { lastW = window.innerWidth; refetchCharts(); } }, 300);
   });
-  if ($$(".ha-chartbox").length) { window.requestAnimationFrame(refetchCharts); }
+  if ($$(".ha-chartbox").length) { window.requestAnimationFrame(function () { refetchCharts(); }); }
 
   /* Crosshair: tap or move shows the nearest reading; it stays until the next tap. */
   main.addEventListener("pointerdown", crosshair);
@@ -183,24 +256,36 @@
     $$(".ha-stepper", ctl).forEach(function (st) {
       var base = parseFloat(st.getAttribute("data-value")), lo = parseFloat(st.getAttribute("data-lo")),
         hi = parseFloat(st.getAttribute("data-hi")), step = parseFloat(st.getAttribute("data-step")) || 0.5,
-        imperial = st.getAttribute("data-imperial") === "1", scaldC = parseFloat(st.getAttribute("data-scald")),
+        imperial = st.getAttribute("data-imperial") === "1", unit = st.getAttribute("data-unit") || (imperial ? "°F" : "°C"), scaldC = parseFloat(st.getAttribute("data-scald")),
         val = $(".ha-val", st), scald = $(".ha-scald", st.closest(".ha-ctl")), cur = base;
       if (isNaN(base)) return;
       var original = val.textContent;
+      /* The server's stops: grid values that each read differently (one formatter, present.setpoint_parts), so
+         every tap changes what's on screen, in °C and in °F. */
+      var stops = [];
+      try { stops = JSON.parse(st.getAttribute("data-stops") || "[]"); } catch (e) { stops = []; }
+      function same(a, b) { return Math.abs(a - b) < 1e-9; }
+      function textOf(v) { for (var i = 0; i < stops.length; i++) if (same(stops[i][0], v)) return stops[i][1]; return original; }
       function show() {
-        val.textContent = cur === base ? original : fmt(cur, imperial);
-        val.classList.toggle("ha-staged", cur !== base);
+        val.textContent = same(cur, base) ? original : textOf(cur);
+        val.classList.toggle("ha-staged", !same(cur, base));
         if (scald && !isNaN(scaldC)) scald.hidden = !(cur > scaldC);
       }
       $$("[data-step-dir]", st).forEach(function (b) {
         b.addEventListener("click", function () {
-          var next = Math.min(hi, Math.max(lo, cur + step * parseInt(b.getAttribute("data-step-dir"), 10)));
-          if (next === cur) return;
+          var dir = parseInt(b.getAttribute("data-step-dir"), 10), next = null;
+          for (var i = 0; i < stops.length; i++) {
+            var v = stops[i][0];
+            if (v < lo - 1e-9 || v > hi + 1e-9) continue;
+            if (dir > 0 && v > cur + 1e-9) { next = v; break; }
+            if (dir < 0 && v < cur - 1e-9) next = v;
+          }
+          if (next === null) return;
           var was = pending; cur = next;
-          if (cur === base) { if (was) { pending.undo = null; unstage(); } show(); return; }
+          if (same(cur, base)) { if (was) { pending.undo = null; unstage(); } show(); return; }
           if (was) { was.undo = null; }
           stage({ control: st.closest(".ha-ctl").getAttribute("data-control"), value: String(cur),
-            label: "Set to " + fmt(cur, imperial), undo: function () { cur = base; show(); } });
+            label: "Set to " + textOf(cur), undo: function () { cur = base; show(); } });
           show();
         });
       });
@@ -255,19 +340,29 @@
   /* Hub down: "Try now" reloads; the poll below reloads by itself once the hub answers. */
   main.addEventListener("click", function (e) { if (e.target.closest("[data-ha-retry]")) window.location.reload(); });
 
-  /* ---- rev poll: a cheap "has anything changed" check; paused while hidden so a background tab can't keep the app awake ---- */
+  /* ---- rev poll: a cheap "has anything changed" check; paused while hidden so a background tab can't keep the app awake.
+     It also carries the visitor's role and access: losing either drops the data at once, mid-interaction too. ---- */
   var revUrl = main.getAttribute("data-rev-url"), rev = main.getAttribute("data-rev"), timer = null;
+  var pageRole = main.getAttribute("data-role"), pageKey = main.getAttribute("data-key");
   function poll() {
-    if (document.hidden || !revUrl) return;
-    fetch(revUrl, { credentials: "same-origin" }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
-      if (!j || j.rev === undefined) return;
+    if (document.hidden || !revUrl || denied) return;
+    var q = "";
+    if (pageKey) q = "?key=" + encodeURIComponent(pageKey) + (drawn() && historyShown() ? "&h=1" : "");
+    fetch(revUrl + q, { credentials: "same-origin" }).then(function (r) {
+      if (refused(r)) { denyAll(false); return null; }
+      return r.ok ? r.json() : null;
+    }).then(function (j) {
+      if (!j || j.rev === undefined || denied) return;
+      if (pageRole === "admin" && j.role && j.role !== "admin") { denyAll(true); return; }
+      if (j.access && j.access.read === false) { denyAll(false); return; }
+      if (j.access && j.access.history === false) denyHistory();
       if (main.hasAttribute("data-down")) { if (j.rev !== null && !j.unreachable) window.location.reload(); return; }
-      if (String(j.rev) === String(rev)) return;
+      if (String(j.rev) === String(rev) && (!j.role || j.role === pageRole)) return;
       if (staged || sheetOpen || (document.activeElement && document.activeElement.tagName === "INPUT")) return;
       window.location.reload();
     }).catch(function () {});
   }
-  function schedule() { clearInterval(timer); timer = document.hidden ? null : setInterval(poll, 5000); }
-  document.addEventListener("visibilitychange", function () { schedule(); if (!document.hidden) poll(); });
+  function schedule() { clearInterval(timer); timer = document.hidden || denied ? null : setInterval(poll, 5000); }
+  document.addEventListener("visibilitychange", function () { schedule(); if (!document.hidden) { poll(); refetchCharts(); } });
   schedule();
 })();

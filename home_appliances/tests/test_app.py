@@ -39,6 +39,13 @@ def visible_text(body):
     return re.sub(r"\s+", " ", html.unescape(body))
 
 
+def reported(contract):
+    """Values for every sensor the charts of ``contract`` draw: the app asks the hub only for reported ones."""
+    names = {s for c in charts.CHARTS.get(contract, ()) for names, _ in c.get("lines", ()) for s in names}
+    names |= {c["band"] for c in charts.CHARTS.get(contract, ()) if c.get("band")}
+    return {s: {"value": 1.0, "at": NOW} for s in names}
+
+
 class Pages(SimpleTestCase):
     factory = RequestFactory()
 
@@ -96,7 +103,7 @@ class Pages(SimpleTestCase):
         self.assertIn("theme-night", self.page(views.index, "sp_like", now=NOW.replace(hour=20, minute=10)))
 
     # -- guests ---------------------------------------------------------------------------------------
-    def test_guest_never_sees_the_heater_or_admin_parts(self):
+    def test_guest_never_sees_an_unshared_heater_or_admin_parts(self):
         body = self.page(views.index, "sp_like", GUEST)
         text = visible_text(body)
         self.assertNotIn("Water heater", text)
@@ -109,9 +116,11 @@ class Pages(SimpleTestCase):
     def test_guest_sees_history_of_shared_appliances(self):
         body = self.page(views.detail, "guest_shared", GUEST, "arctic-hp1", tab="history")
         self.assertIn('data-tab="history"', body)
-        self.assertIn("<svg", body)
+        self.assertIn('data-chart="water"', body)
         self.assertNotIn("Recent changes", visible_text(body))
         self.assertNotIn("About", visible_text(body))
+        out = json.loads(self.call(views.chart, "guest_shared", GUEST, "arctic-hp1", range="24h", w="900").content)
+        self.assertTrue(any(c["svg"].startswith("<svg") for c in out["charts"]))
 
     def test_guest_admin_pages_are_404(self):
         for view in (views.changes, views.details):
@@ -126,11 +135,40 @@ class Pages(SimpleTestCase):
         self.assertIn("Turn off", visible_text(lights))
         self.assertNotIn(" disabled", lights.split('aria-label="Controls"')[1].split("</section>")[0])
 
-    def test_guest_never_gets_water_heater_control_even_if_shared(self):
-        view = hubdata.FixtureHub("sp_like", now=NOW)
-        view.raw["appliances"][2]["guest_shared"] = True
-        view.raw["appliances"][2]["controls"]["mode"]["guest"] = True
-        self.assertNotIn("rheem-wh", [a["key"] for a in view.view(GUEST)["appliances"]])
+    def test_guest_sees_a_shared_heater_but_never_gets_its_controls(self):
+        """Lead ruling: guests SEE a shared normal-sensitivity heater (overview, detail, History) but get no
+        control markup, even with every control marked for guests (the hub's water_heater/1 hard rule)."""
+        view = hubdata.FixtureHub("guest_heater", now=NOW).view(GUEST)
+        heater = present.find(view, "rheem-wh")
+        self.assertIsNotNone(heater, "a shared heater is in the guest view")
+        self.assertEqual(heater["controls"], {})
+        self.assertIn("Water heater", visible_text(self.page(views.index, "guest_heater", GUEST)))
+        for tab in ("now", "history"):
+            body = self.page(views.detail, "guest_heater", GUEST, "rheem-wh", tab=tab)
+            for marker in ("ha-controls", "data-ha-act", "data-ha-force", "data-step-dir", "data-ha-send",
+                           'role="radiogroup" aria-labelledby="ha-l-mode"'):
+                self.assertNotIn(marker, body, f"{tab}: control markup {marker!r} for a guest")
+            self.assertNotIn("Clean the air filter", visible_text(body), "no incident text for guests")
+        out = json.loads(self.call(views.chart, "guest_heater", GUEST, "rheem-wh", range="24h", w="900").content)
+        self.assertTrue(out["charts"][0]["svg"].startswith("<svg"), "guests get the heater's History")
+        # An extension of water_heater/1 is held to the same rule.
+        ext = dict(heater, type="acme.water_heater/1", extends="water_heater/1", guest_shared=True,
+                   controls={"mode": {"guest": True}}, sensitivity="normal")
+        self.assertEqual(hubdata.guest_projection({"appliances": [ext], "now": NOW})["appliances"][0]["controls"], {})
+        # The lights keep their guest controls: the rule is the heater's, not every type's.
+        lights = self.page(views.detail, "guest_heater", GUEST, "govee-deck")
+        self.assertIn("data-ha-act", lights)
+
+    def test_about_says_how_a_heater_is_shared(self):
+        hub = hubdata.FixtureHub("guest_heater", now=NOW)
+        view = hub.view(ADMIN)
+        text = visible_text(self.page(views.detail, "guest_heater", ADMIN, "rheem-wh"))
+        self.assertIn("Shown to guests. They can't change it.", text)
+        self.assertNotIn("never shared", text)
+        self.assertIn("Not shown to guests.", visible_text(self.page(views.detail, "sp_like", ADMIN, "rheem-wh")))
+        sensitive = dict(present.find(view, "rheem-wh"), sensitivity="sensitive")
+        self.assertEqual(present.about(sensitive, view, TZ, ADMIN)["lines"][-1]["text"],
+                         "Not shown to guests: it's marked sensitive.")
 
     def test_guest_empty_state(self):
         text = visible_text(self.page(views.index, "guest_nothing", GUEST))
@@ -162,7 +200,7 @@ class Pages(SimpleTestCase):
     def test_detail_states(self):
         cases = {
             ("incident_family_hidden_child", "arctic-hp2"): ["Since 8:57 AM · 1 more alert about this on the hub ›",
-                                                              "How-to", "Acknowledge"],
+                                                              "How-to"],
             ("incident_history_only", "arctic-hp1"): ["History is missing for 2 hours", "Acknowledge"],
             ("incident_acked", "arctic-hp2"): ["Acknowledged 9:57 AM by Stefan"],
             ("maintenance_due", "rheem-wh"): ["Maintenance", "Clean the air filter", "Due since Dec 1"],
@@ -282,7 +320,9 @@ class Pages(SimpleTestCase):
                     self.assertEqual(resp.status_code, 200)
                     out = json.loads(resp.content)
                     self.assertTrue(out["svg"].startswith("<svg"))
-                    self.assertEqual({c["id"] for c in out["charts"]}, {c["id"] for c in charts.CHARTS[
+                    self.assertEqual([c["id"] for c in out["charts"]], [cid], "id asks for one chart (budget)")
+                    whole = json.loads(self.call(views.chart, "sp_like", ADMIN, key, range=rng, w="900").content)
+                    self.assertEqual({c["id"] for c in whole["charts"]}, {c["id"] for c in charts.CHARTS[
                         present._base_type(present.find(hubdata.FixtureHub("sp_like", now=NOW).view(ADMIN), key))]})
                     self.assertTrue(all({"x", "t"} <= set(p) for p in out["points"]))
         self.assertEqual(self.call(views.chart, "sp_like", ADMIN, "arctic-hp1", id="water", range="1y").status_code, 400)
@@ -294,6 +334,111 @@ class Pages(SimpleTestCase):
     def test_rev(self):
         self.assertEqual(json.loads(self.call(views.rev, "sp_like").content)["rev"], 41)
         self.assertTrue(json.loads(self.call(views.rev, "hub_down").content)["unreachable"])
+
+    # -- review round 1 ---------------------------------------------------------------------------------
+    def denied(self, view, fixture, role, *args, deny=(), **query):
+        request = self.factory.get("/", query)
+        request.user = ADMIN_USER if role == ADMIN else GUEST_USER
+        request.bdh_fixture, request.bdh_now, request.bdh_deny_history = fixture, NOW, frozenset(deny)
+        return view(request, *args)
+
+    def test_a_family_with_a_child_only_on_the_hub_is_never_ackable(self):
+        """F1 hidden-child: no Acknowledge (the hub would refuse it), but the line to the hub's Alerts stays."""
+        body = self.page(views.detail, "incident_family_hidden_child", ADMIN, "arctic-hp2")
+        self.assertNotIn('data-ha-act="incident_ack"', body)
+        self.assertNotIn("Acknowledge", visible_text(body))
+        self.assertIn("1 more alert about this on the hub", visible_text(body))
+        # Even if the hub said ackable, a hidden child keeps it off (the app never offers what the hub refuses).
+        hub = hubdata.FixtureHub("incident_family_hidden_child", now=NOW)
+        hub.raw["appliances"][0]["incidents"][0]["ackable"] = True
+        a = hub.view(ADMIN)["appliances"][0]
+        self.assertFalse(present.detail(a, hub.view(ADMIN), ADMIN)["incidents"][0]["ackable"])
+
+    def test_a_family_the_app_fully_sees_and_a_childless_history_incident_are_ackable(self):
+        """The opposite cases: every child visible, and the childless HISTORY incident (plan v4)."""
+        for fixture, key in (("sp_like", "arctic-hp2"), ("incident_history_only", "arctic-hp1")):
+            with self.subTest(fixture=fixture):
+                body = self.page(views.detail, fixture, ADMIN, key)
+                self.assertIn('data-ha-act="incident_ack"', body)
+                self.assertNotIn("more alert about this on the hub", visible_text(body))
+
+    def test_refused_history_is_a_403_and_draws_nothing(self):
+        resp = self.denied(views.chart, "sp_like", ADMIN, "arctic-hp1", deny=["arctic-hp1"], range="24h", w="900")
+        self.assertEqual(resp.status_code, 403)
+        body = json.loads(resp.content)
+        self.assertEqual(body["state"], "no_access")
+        self.assertNotIn("svg", json.dumps(body))
+        one = self.denied(views.chart, "sp_like", ADMIN, "arctic-hp1", deny=["arctic-hp1"], id="water", range="24h")
+        self.assertEqual(one.status_code, 403)
+        page = self.denied(views.detail, "sp_like", ADMIN, "arctic-hp1", deny=["arctic-hp1"]).content.decode()
+        self.assertIn("History isn't available here anymore.", visible_text(page))
+        self.assertNotIn("data-chart=", page)
+        self.assertNotIn("data-ha-range=", page)  # no range chips for history that isn't there (as the JS denial does)
+
+    def test_rev_reports_role_and_access(self):
+        def rev(fixture, role, key=None, deny=(), h="1"):
+            q = {"key": key, "h": h} if key else {}
+            return json.loads(self.denied(views.rev, fixture, role, deny=deny, **q).content)
+        self.assertEqual(rev("sp_like", ADMIN)["role"], ADMIN)
+        self.assertEqual(rev("sp_like", GUEST)["role"], GUEST)
+        self.assertEqual(rev("sp_like", ADMIN, "arctic-hp1")["access"], {"read": True, "history": True})
+        self.assertEqual(rev("sp_like", ADMIN, "arctic-hp1", deny=["arctic-hp1"])["access"]["history"], False)
+        self.assertNotIn("history", rev("sp_like", ADMIN, "arctic-hp1", h="0")["access"], "no history check unless shown")
+        # Sharing revoked or never there: the appliance left the guest's view.
+        self.assertEqual(rev("sp_like", GUEST, "rheem-wh")["access"], {"read": False, "history": False})
+
+    def test_page_js_drops_data_on_denial_and_never_defers_it(self):
+        """The browser behaviour is proven by tools/shots/browser_checks.py on builder; this pins the contract
+        the page relies on, so a refactor can't quietly move the denial behind the "busy" deferral."""
+        js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
+        poll = js[js.index("function poll()"):js.index("function schedule()")]
+        defer = poll.index("if (staged || sheetOpen")
+        for check in ("denyAll(true)", "j.access.read === false", "denyHistory()"):
+            self.assertLess(poll.index(check), defer, f"{check} must run before the busy deferral")
+        self.assertRegex(js, r"function refused\(r\)[\s\S]*?401[\s\S]*?403[\s\S]*?404[\s\S]*?redirected")
+        self.assertIn('getAttribute("data-stops")', js, "the stepper walks the server's stops")
+        self.assertNotIn("function fmt(", js, "one set-point formatter, on the server")
+
+    def test_every_stepper_tap_changes_what_is_shown(self):
+        """The stepper's stops read differently from each other, in order, over the whole grid, in °C and °F,
+        and the value on screen before a tap is the stop's own text (51.5 °C is "51.5°C", never "52°C")."""
+        from bdh_sdk import units as hub_units
+
+        for system in ("metric", "imperial"):
+            u = hub_units.units(system)
+            with self.subTest(units=system):
+                stops = present.setpoint_stops(43.5, 60, 0.5, u)
+                texts = [t for _c, t in stops]
+                self.assertEqual(len(texts), len(set(texts)), texts)
+                nums = [float(t.rstrip("°CF")) for t in texts]
+                self.assertEqual(nums, sorted(nums))
+                self.assertEqual((stops[0][0], stops[-1][0]), (43.5, 60))
+                for c, t in stops:
+                    self.assertEqual(present.value_text("water_heater/1", "setpoint", c, u), t)
+        imperial = hub_units.units("imperial")
+        self.assertEqual([t for _c, t in present.setpoint_stops(43.5, 60, 0.5, imperial)].count("118°F"), 1)
+        self.assertEqual(present.value_text("water_heater/1", "setpoint", 51.5, hub_units.units("metric")), "51.5°C")
+        body = self.page(views.detail, "maintenance_due", ADMIN, "rheem-wh")
+        stepper = body.split('class="ha-stepper"')[1].split("</div>")[0]
+        self.assertIn('data-value="51.5"', stepper)
+        self.assertIn(">51.5°C<", stepper)
+        self.assertIn("51.5°C", visible_text(body.split('class="ha-stepper"')[0]), "the Set to fact agrees")
+
+    def test_detail_spends_no_history_budget(self):
+        """Charts are drawn once, by api/chart at the real width; the page itself asks the hub for no history."""
+        class Hub(hubdata.FixtureHub):
+            calls = 0
+
+            def series(self, *a):
+                Hub.calls += 1
+                return super().series(*a)
+        hub = Hub("sp_like", now=NOW)
+        request = self.factory.get("/")
+        request.user = ADMIN_USER
+        from unittest import mock
+        with mock.patch.object(hubdata, "for_request", return_value=hub):
+            views.detail(request, "arctic-hp1")
+        self.assertEqual(Hub.calls, 0)
 
 
     # -- UX round 1 (d405aa6): one test per class -----------------------------------------------------------
@@ -441,11 +586,10 @@ class Pages(SimpleTestCase):
         self.assertIn("hub_alerts", seen)
 
     def test_empty_chart_collapses_to_one_line(self):
-        body = self.page(views.detail, "sp_like", ADMIN, "arctic-hp2", tab="history")
-        box = body.split('data-chart="cop"')[1].split("</figure>")[0]
-        self.assertIn("Efficiency · No data in the last 24 hours", visible_text(box))
-        self.assertIn("ha-chart-empty", body.split('data-chart="cop"')[0].rsplit("<figure", 1)[1])
-        self.assertNotIn("<svg", box)
+        day = json.loads(self.call(views.chart, "sp_like", ADMIN, "arctic-hp2", range="24h", w="900").content)
+        cop = next(c for c in day["charts"] if c["id"] == "cop")
+        self.assertEqual((cop["empty"], cop["retry"], cop["note"], cop["svg"]),
+                         (True, False, "No data in the last 24 hours", ""))
         css = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.css").read_text()
         self.assertRegex(css, r"\.ha-cnote \{[^}]*white-space: pre", "a flex title drops the space before the dot")
         out = json.loads(self.call(views.chart, "sp_like", ADMIN, "arctic-hp2", range="7d", w="900").content)
@@ -504,7 +648,7 @@ class Charts(SimpleTestCase):
                 self.assertIn(f'viewBox="0 0 {w} ', out["svg"])
 
     def render_chart(self, chart_id, points, width, phone):
-        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        a = {"key": "k", "type": "heat_pump/1", "values": reported("heat_pump/1"), "history": {}}
         view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
         return charts.render(self.hub(points), a, view, chart_id, "30d", width, phone)
 
@@ -520,7 +664,7 @@ class Charts(SimpleTestCase):
 
             def feeds(self, *a):
                 return []
-        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        a = {"key": "k", "type": "heat_pump/1", "values": reported("heat_pump/1"), "history": {}}
         view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
         svg = charts.render(Hub(), a, view, "power", "24h", 900, False)["svg"]
         self.assertNotIn('class="ax2"', svg)
@@ -551,17 +695,17 @@ class Charts(SimpleTestCase):
             def feeds(self, *a):
                 return []
         for contract, specs in charts.CHARTS.items():
-            for spec in specs:
-                if spec.get("kind") == "feeds":
+            for chart_spec in specs:
+                if chart_spec.get("kind") == "feeds":
                     continue
                 for phone, width in ((False, 900), (True, 390)):
-                    a = {"key": "k", "type": contract, "values": {}, "history": {}}
+                    a = {"key": "k", "type": contract, "values": reported(contract), "history": {}}
                     view = {"now": NOW, "tz": "America/Vancouver", "units": "imperial", "appliances": [a]}
-                    with self.subTest(contract=contract, chart=spec["id"], phone=phone):
-                        svg = charts.render(Hub(), a, view, spec["id"], "24h", width, phone)["svg"]
+                    with self.subTest(contract=contract, chart=chart_spec["id"], phone=phone):
+                        svg = charts.render(Hub(), a, view, chart_spec["id"], "24h", width, phone)["svg"]
                         left = re.findall(r'<text class="ax" [^>]*text-anchor="end"[^>]*>([^<]+)<', svg)
                         right = re.findall(r'<text class="ax2" x="([\d.]+)"[^>]*>([^<]+)<', svg)
-                        sensors = [s[0][0] for s in spec["lines"]]
+                        sensors = [s[0][0] for s in chart_spec["lines"]]
                         units = {charts._convert(s, [1.0], hub_units.units("imperial"))[1] for s in sensors}
                         if len(units) == 2:
                             self.assertTrue(right, "a second unit needs its own axis")
@@ -635,10 +779,13 @@ class Charts(SimpleTestCase):
 
             def feeds(self, *a):
                 return []
-        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        values = {s: {"value": 1.0, "at": NOW} for s in ("outlet_temp", "inlet_temp", "outdoor_temp", "power_w",
+                                                          "heat_out_w", "cop")}
+        a = {"key": "k", "type": "heat_pump/1", "values": values, "history": {}}
         view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
         charts.render_all(Hub(), a, view, "24h", 820)
         self.assertEqual(len(calls), len(set(calls)))
+        self.assertEqual(sorted(calls), sorted(values), "one call per reported sensor, none for fallbacks it lacks")
 
     def test_band_says_no_data_and_the_current_value_at_its_end(self):
         hub = hubdata.FixtureHub("sp_like", now=NOW)
@@ -664,7 +811,7 @@ class Charts(SimpleTestCase):
 
             def feeds(self, *a):
                 return []
-        b = {"key": "k", "type": "water_heater/1", "values": {}, "history": {}}
+        b = {"key": "k", "type": "water_heater/1", "values": reported("water_heater/1"), "history": {}}
         v = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [b]}
         svg = charts.render(Hub(), b, v, "tank", "24h", 820)["svg"]
         self.assertIn('class="bt gp"', svg)
@@ -745,7 +892,7 @@ class Charts(SimpleTestCase):
 
             def feeds(self, *a):
                 return []
-        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        a = {"key": "k", "type": "heat_pump/1", "values": reported("heat_pump/1"), "history": {}}
         view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
         for width, phone in ((1600, False), (820, False), (390, True)):
             with self.subTest(width=width, phone=phone):
@@ -780,7 +927,7 @@ class Charts(SimpleTestCase):
                 self.assertRegex(best["t"], r"^\d{1,2}:\d\d [AP]M · No data$")
 
     def test_phone_legend_keeps_clear_of_the_top_tick_without_gaps(self):
-        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        a = {"key": "k", "type": "heat_pump/1", "values": reported("heat_pump/1"), "history": {}}
         view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
         svg = charts.render(self.hub(lambda s, u, st: [[s.timestamp() + i * st, -4 + i % 7] for i in range(300)]),
                             a, view, "outdoor", "24h", 390, True)["svg"]
@@ -904,7 +1051,196 @@ class Hubdata(SimpleTestCase):
             self.assertNotIn(word, dumped)
 
 
+class FakeClock:
+    """A monotonic clock that only moves when someone sleeps on it."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class HubBucket:
+    """The hub's ``appliances.history`` limiter as PR2 runs it (broker/ratelimit.py: 1/s, burst 5)."""
+
+    def __init__(self, clock, tokens=5.0, rate=1.0, burst=5.0):
+        self.clock, self.tokens, self.rate, self.burst, self.last = clock, tokens, rate, burst, clock()
+        self.refused = []
+
+    def wrap(self, op):
+        from bdh_sdk.testing.appliances import FakeHubError
+
+        def guarded(p):
+            now = self.clock()
+            self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
+            self.last = now
+            if self.tokens < 1:
+                self.refused.append(p["sensor"])
+                raise FakeHubError("rate_limited", "slow down")
+            self.tokens -= 1
+            return op(p)
+        return guarded
+
+
+class HistoryBudgetTests(SimpleTestCase):
+    def test_burst_then_one_a_second_then_refuse(self):
+        clock = FakeClock()
+        budget = hubdata.HistoryBudget(clock=clock, sleep=clock.sleep)
+        for _ in range(5):
+            budget.take()
+        self.assertEqual(clock(), 1000.0, "the burst costs no waiting")
+        budget.take()
+        self.assertAlmostEqual(clock(), 1001.0, msg="the sixth waits one second")
+        with self.assertRaises(hubdata.Throttled):
+            budget.take(max_wait=0)
+        clock.sleep(10)
+        for _ in range(5):
+            budget.take(max_wait=0)
+        with self.assertRaises(hubdata.Throttled):
+            budget.take(max_wait=0)
+
+    def test_concurrent_callers_book_their_wait_in_turn(self):
+        """Debt booked under the lock: a caller arriving behind a waiting one waits longer, and past MAX_WAIT it
+        is refused at once rather than queueing behind a slow page."""
+        clock = FakeClock()
+        waits = []
+        budget = hubdata.HistoryBudget(clock=clock, sleep=waits.append)  # the clock doesn't move: all "concurrent"
+        for _ in range(5):
+            budget.take()
+        budget.take()
+        with self.assertRaises(hubdata.Throttled):
+            budget.take()  # would need 2 s > MAX_WAIT 1.5
+        self.assertEqual(waits, [1.0])
+
+
 class LiveHubTests(SimpleTestCase):
+    def live(self, fake, bucket_tokens=5.0, budget=None):
+        clock = FakeClock()
+        bucket = HubBucket(clock, tokens=bucket_tokens)
+        fake._op_history = bucket.wrap(fake._op_history)
+        from django.utils import timezone
+
+        live = hubdata.LiveHub(now=timezone.now(), budget=budget or hubdata.HistoryBudget(clock=clock, sleep=clock.sleep))
+        return live, bucket, clock
+
+    def heat_pump(self, fake):
+        sensors = {"online": True, "outlet_temp": 45.0, "inlet_temp": 40.0, "outdoor_temp": -3.0, "power_w": 900.0,
+                   "heat_out_w": 2900.0, "cop": 3.2}
+        fake.add("hp", "heat_pump/1", "Heat pump", values=sensors)
+        t0 = fake.now() - 3600
+        hist = fake.appliances["hp"]["history"]
+        for i in range(60):
+            for name, v in sensors.items():
+                if name != "online":
+                    hist.append((t0 + i * 60, name, v + i % 5))
+
+    def test_a_heat_pump_page_fits_the_hub_limit(self):
+        from bdh_sdk.testing import install_fake_appliances
+
+        with install_fake_appliances(app_id="home_appliances") as fake:
+            self.heat_pump(fake)
+            live, bucket, clock = self.live(fake)
+            view = live.view(ADMIN)
+            a = present.find(view, "hp")
+            out = charts.render_all(live, a, view, "24h", 900)
+            self.assertEqual(bucket.refused, [], "the app never runs into the hub's limit")
+            self.assertTrue(all(not o["retry"] for o in out))
+            self.assertTrue(all(o["svg"].startswith("<svg") for o in out), [o["id"] for o in out if not o["svg"]])
+            self.assertAlmostEqual(clock() - 1000.0, 1.0, msg="six series: five at once, the sixth a second later")
+            # A second page straight after waits its turn instead of being refused.
+            charts.render_all(live, a, view, "7d", 900)
+            self.assertEqual(bucket.refused, [])
+
+    def test_a_refusal_blanks_only_its_own_chart(self):
+        """Another tab (or a restart) spent the hub's bucket: the refused series' charts say "No data right now"
+        with a retry; the others still draw."""
+        from bdh_sdk.testing import install_fake_appliances
+
+        with install_fake_appliances(app_id="home_appliances") as fake:
+            self.heat_pump(fake)
+            live, bucket, _ = self.live(fake, bucket_tokens=2.0)
+            view = live.view(ADMIN)
+            a = present.find(view, "hp")
+            out = {o["id"]: o for o in charts.render_all(live, a, view, "24h", 900)}
+            self.assertTrue(bucket.refused)
+            for o in out.values():
+                lines = next(c for c in charts.CHARTS["heat_pump/1"] if c["id"] == o["id"])["lines"]
+                hit = any(s in bucket.refused for names, _ in lines for s in names)
+                with self.subTest(chart=o["id"]):
+                    if hit and not o["svg"]:
+                        self.assertEqual((o["retry"], o["note"], o["points"]), (True, "No data right now", []))
+                    else:
+                        self.assertFalse(o["retry"])
+            self.assertTrue(any(o["retry"] for o in out.values()))
+            self.assertTrue(any(o["svg"] for o in out.values()), "one refusal doesn't blank the page")
+
+    def test_a_drained_app_budget_is_a_retry_not_a_queue(self):
+        from bdh_sdk.testing import install_fake_appliances
+
+        with install_fake_appliances(app_id="home_appliances") as fake:
+            self.heat_pump(fake)
+            waits = []
+            budget = hubdata.HistoryBudget(clock=FakeClock(), sleep=waits.append)
+            budget.tokens = 0.0
+            budget.take()  # someone else is already waiting a second
+            live, bucket, _ = self.live(fake, budget=budget)
+            view = live.view(ADMIN)
+            out = charts.render(live, present.find(view, "hp"), view, "outdoor", "24h", 900)
+            self.assertEqual((out["retry"], out["svg"]), (True, ""))
+            self.assertEqual(bucket.refused, [], "refused app-side, the hub never saw it")
+
+    def test_revoked_history_is_no_access(self):
+        from bdh_sdk.testing import install_fake_appliances
+
+        with install_fake_appliances(app_id="home_appliances", grants=["appliances.read:heat_pump/1",
+                                                                       "appliances.history:heat_pump/1"]) as fake:
+            fake.add("hp", "heat_pump/1", "Heat pump", values={"online": True, "outdoor_temp": -3.0},
+                     connector="arctic")
+            live, _, _ = self.live(fake)
+            view = live.view(ADMIN)
+            a = present.find(view, "hp")
+            self.assertIs(live.can_history(a), True)
+            fake.grants = ["appliances.read:heat_pump/1"]  # the admin unticked history
+            self.assertIs(live.can_history(a), False)
+            with self.assertRaises(hubdata.NoAccess):
+                charts.render(live, a, view, "outdoor", "24h", 900)
+            self.assertIsNone(charts.sparkline(live, a, view, "outdoor_temp"), "a sparkline never draws around a refusal")
+            fake.unreachable = True
+            self.assertIsNone(live.can_history(a), "can't say is not a refusal")
+
+    def test_live_view_keeps_extends(self):
+        from unittest import mock
+
+        class Client:
+            def state(self):
+                return {"appliances": [{"key": "x", "type": "acme.water_heater/1", "extends": "water_heater/1",
+                                        "name": "Tank", "values": {"online": True}, "observed_at": None}]}
+        from bdh_sdk import appliances as ap
+
+        live = hubdata.LiveHub()
+        with mock.patch.object(hubdata.LiveHub, "_client", return_value=(Client(), ap.HubError)):
+            a = live.view(ADMIN)["appliances"][0]
+        self.assertEqual(a["extends"], "water_heater/1")
+        self.assertTrue(hubdata.guest_controls_forbidden(a))
+
+    def test_feeds_go_through_the_budget(self):
+        from bdh_sdk.testing import install_fake_appliances
+
+        with install_fake_appliances(app_id="home_appliances") as fake:
+            fake.add("pk", "pet_feeder/1", "Feeder", values={"online": True})
+            now = fake.now()
+            fake.appliances["pk"]["history"] += [(now - 600, "last_fed_at", now - 650), (now - 599, "last_fed_portions", 2)]
+            live, bucket, _ = self.live(fake)
+            from datetime import timedelta
+            got = live.feeds("pk", live.now - timedelta(days=1), live.now)
+            self.assertEqual(got, [[now - 650, 2]])
+            self.assertEqual(bucket.tokens, 3.0, "two history calls, both counted")
+
+    # -- the original live test --
     def test_live_hub_maps_state_and_history(self):
         from bdh_sdk.testing import install_fake_appliances
 
