@@ -165,7 +165,7 @@ FIXTURES = {
     "found_one": fx([HP1, HP2], found=[{"connector": "Arctic", "count": 1}]),
     "incident_family_hidden_child": fx([variant(HP2, incidents=[dict(HP2["incidents"][0],
                                                                      hidden_text="1 more alert about this is only on the hub.",
-                                                                     hidden_at="-90m")])]),
+                                                                     hidden_count=1, hidden_at="-90m")])]),
     "incident_history_only": fx([variant(HP1, verdict="check", headline="Some history is missing.", incidents=[{
         "id": 402, "severity": "check", "title": "History is missing for 2 hours",
         "text": "The hub didn't get readings from 10:00 PM to midnight.", "opened_at": "-12h", "ackable": True}])]),

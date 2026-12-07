@@ -90,13 +90,15 @@ def detail(request, key):
     if range_key not in charts.RANGES:
         range_key = "24h"
     rendered = []
-    for ch in d["charts"]:
+    if d["charts"]:
         try:
-            out = charts.render(hub, a, view, ch["id"], range_key, 820)
+            outs = {o["id"]: o for o in charts.render_all(hub, a, view, range_key, 820)}
         except hubdata.HubUnavailable:
-            out = None
-        rendered.append({"id": ch["id"], "title": ch["title"], "out": out,
-                         "points": charts.points_json(out["points"]) if out else "[]"})
+            outs = {}
+        for ch in d["charts"]:
+            out = outs.get(ch["id"])
+            rendered.append({"id": ch["id"], "title": ch["title"], "out": out,
+                             "points": charts.points_json(out["points"]) if out else "[]"})
     ctx = _base(request, view, role)
     tab = request.GET.get("tab", "now")
     if tab not in ("now", "history", "changes") or (tab == "changes" and role != ADMIN):
@@ -145,7 +147,8 @@ def details(request, key):
 
 @require_GET
 def chart(request, key):
-    """One chart at the page's real width: ``{"svg", "points"}`` (JSON, so the page swaps it in place)."""
+    """Every chart at the page's real width, on one shared plot width (JSON, so the page swaps them in place):
+    ``{"charts": [{"id", "svg", "points", "empty", "note"}]}``; with ``id``, that chart's fields at the top level too."""
     role = _role(request)
     hub, view = _view(request, role)
     if view is None:
@@ -153,7 +156,7 @@ def chart(request, key):
     a = _appliance(view, key)
     d = present.detail(a, view, role)
     chart_id = request.GET.get("id", "")
-    if chart_id not in {c["id"] for c in d["charts"]}:
+    if not d["charts"] or (chart_id and chart_id not in {c["id"] for c in d["charts"]}):
         raise Http404("No such chart")
     range_key = request.GET.get("range", "24h")
     if range_key not in charts.RANGES:
@@ -163,10 +166,15 @@ def chart(request, key):
     except ValueError:
         width = 820
     try:
-        out = charts.render(hub, a, view, chart_id, range_key, width, phone=_phone(request))
+        outs = charts.render_all(hub, a, view, range_key, width, phone=_phone(request))
     except hubdata.HubUnavailable:
         return JsonResponse({"error": "Can't reach the hub right now."}, status=503)
-    return JsonResponse({"svg": out["svg"], "points": out["points"]})
+    items = [{"id": o["id"], "svg": o["svg"], "points": o["points"], "empty": o["empty"],
+              "note": o["note"] or (f"{o['band_title']} below" if o["band_title"] else "")} for o in outs]
+    body = {"charts": items}
+    if chart_id:
+        body.update(next(i for i in items if i["id"] == chart_id))
+    return JsonResponse(body)
 
 
 @require_GET

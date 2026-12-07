@@ -34,20 +34,27 @@
   var chartUrl = main.getAttribute("data-chart-url");
   var range = (function () { var s = $(".ha-chip.ha-sel[data-ha-range]"); return s ? s.getAttribute("data-ha-range") : "24h"; })();
 
-  function fetchChart(box) {
-    var holder = $(".ha-svg", box);
-    var w = Math.round(holder.getBoundingClientRect().width);
-    if (!chartUrl || w < 50) return;
-    var q = "?id=" + encodeURIComponent(box.getAttribute("data-chart")) + "&range=" + encodeURIComponent(range) +
-      "&w=" + w + "&phone=" + (phone() ? 1 : 0);
+  /* All charts in one request, so the server can put them on one plot width (times line up down the stack). */
+  function refetchCharts() {
+    var boxes = $$(".ha-chartbox[data-chart]");
+    if (!chartUrl || !boxes.length) return;
+    var w = Math.round(boxes[0].getBoundingClientRect().width);
+    if (w < 50) return;
+    var q = "?range=" + encodeURIComponent(range) + "&w=" + w + "&phone=" + (phone() ? 1 : 0);
     fetch(chartUrl + q, { credentials: "same-origin" }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
-      if (!j) return;
-      holder.innerHTML = j.svg;
-      holder.setAttribute("data-points", JSON.stringify(j.points || []));
-      $(".ha-readout", box).textContent = "";
+      if (!j || !j.charts) return;
+      j.charts.forEach(function (c) {
+        var box = $('.ha-chartbox[data-chart="' + c.id + '"]');
+        if (!box) return;
+        var holder = $(".ha-svg", box), note = $(".ha-cnote", box);
+        box.classList.toggle("ha-chart-empty", !!c.empty);
+        if (note) note.textContent = c.note ? " · " + c.note : "";
+        holder.innerHTML = c.svg || "";
+        holder.setAttribute("data-points", JSON.stringify(c.points || []));
+        $(".ha-readout", box).textContent = "";
+      });
     }).catch(function () {});
   }
-  function refetchCharts() { $$(".ha-chartbox[data-chart]").forEach(fetchChart); }
 
   $$("[data-ha-range]").forEach(function (a) {
     a.addEventListener("click", function (e) {
@@ -140,9 +147,21 @@
   var ctl = $(".ha-controls");
   if (ctl) {
     var sendrow = $(".ha-sendrow", ctl), stay = $("[data-ha-stay]", ctl), pending = null;
-    var fmt = function (c, imperial) { return imperial ? Math.round(c * 9 / 5 + 32) + " °F" : (Math.round(c * 2) / 2) + " °C"; };
+    var home = document.createComment("sendrow");
+    sendrow.parentNode.insertBefore(home, stay || sendrow);
+    /* On a phone the Set/Cancel row (and the guests warning) goes right under the control that staged it,
+       not at the bottom of the panel (ux finding 9). On the wall it stays at the bottom. */
+    function place(row) {
+      var after = phone() && row ? row : home, parent = after.parentNode;
+      if (stay && stay.parentNode) stay.parentNode.removeChild(stay);
+      sendrow.parentNode.removeChild(sendrow);
+      var ref = after.nextSibling;
+      if (stay) parent.insertBefore(stay, ref);
+      parent.insertBefore(sendrow, ref);
+    }
     function stage(p) {
       unstage(true); pending = p; staged = true;
+      place($('.ha-ctl[data-control="' + p.control + '"]', ctl));
       $(".ha-btn[data-ha-send]", ctl).textContent = p.label;
       sendrow.hidden = false; if (stay) stay.hidden = false;
     }
@@ -201,11 +220,27 @@
       if (s && pending) { post({ op: "command", control: pending.control, value: pending.value }, s); }
     });
 
-    /* Send anyway: an in-page confirm, never native. */
-    var force = $("[data-ha-forcebox]", ctl), forceCtl = null;
+    /* Send anyway: an in-page confirm, never native. Wall: under its own button; phone: a sheet. */
+    var forceCtl = null, forceFrom = null;
+    function anchor(btn, pop) {
+      var box = $(".ha-pop-box", pop);
+      box.style.marginLeft = "0px";
+      if (phone()) return;
+      var row = pop.getBoundingClientRect(), b = btn.getBoundingClientRect(), w = box.getBoundingClientRect().width;
+      var left = Math.max(0, Math.min(b.left - row.left, row.width - w));
+      box.style.marginLeft = left + "px";
+      box.style.setProperty("--caret", Math.max(16, Math.min(w - 30, b.left + b.width / 2 - row.left - left - 7)) + "px");
+    }
     ctl.addEventListener("click", function (e) {
       var f = e.target.closest("[data-ha-force]");
-      if (f) { forceCtl = f.getAttribute("data-ha-force"); force.hidden = false; $("[data-ha-force-send]", force).focus(); return; }
+      if (f) {
+        hideForce();
+        forceCtl = f.getAttribute("data-ha-force"); forceFrom = f;
+        var pop = $('[data-ha-forcebox="' + forceCtl + '"]', ctl);
+        if (!pop) return;
+        pop.hidden = false; anchor(f, pop); $("[data-ha-force-send]", pop).focus();
+        return;
+      }
       if (e.target.closest("[data-ha-wait]")) { hideForce(); return; }
       var fs = e.target.closest("[data-ha-force-send]");
       if (fs) {
@@ -215,14 +250,19 @@
       }
     });
   }
-  function hideForce() { var f = $("[data-ha-forcebox]"); if (f) f.hidden = true; }
+  function hideForce() { $$("[data-ha-forcebox]").forEach(function (f) { f.hidden = true; }); }
+
+  /* Hub down: "Try now" reloads; the poll below reloads by itself once the hub answers. */
+  main.addEventListener("click", function (e) { if (e.target.closest("[data-ha-retry]")) window.location.reload(); });
 
   /* ---- rev poll: a cheap "has anything changed" check; paused while hidden so a background tab can't keep the app awake ---- */
   var revUrl = main.getAttribute("data-rev-url"), rev = main.getAttribute("data-rev"), timer = null;
   function poll() {
     if (document.hidden || !revUrl) return;
     fetch(revUrl, { credentials: "same-origin" }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
-      if (!j || j.rev === undefined || String(j.rev) === String(rev)) return;
+      if (!j || j.rev === undefined) return;
+      if (main.hasAttribute("data-down")) { if (j.rev !== null && !j.unreachable) window.location.reload(); return; }
+      if (String(j.rev) === String(rev)) return;
       if (staged || sheetOpen || (document.activeElement && document.activeElement.tagName === "INPUT")) return;
       window.location.reload();
     }).catch(function () {});

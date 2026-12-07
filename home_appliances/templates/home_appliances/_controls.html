@@ -40,6 +40,15 @@
     </div>
     {% endif %}
     {% if r.budget %}<div class="ha-budget"><span>{{ r.budget }}</span>{% if r.soft and k.force_text %}<button type="button" class="ha-btn ha-btn-ghost" data-ha-force="{{ r.name }}">Send anyway</button>{% endif %}</div>{% endif %}
+    {% if r.soft and r.budget and k.force_text %}
+    <div class="ha-pop" data-ha-forcebox="{{ r.name }}" hidden>
+      <div class="ha-pop-scrim" data-ha-wait></div>
+      <div class="ha-pop-box" role="dialog" aria-modal="true" aria-label="Send anyway: {{ r.label }}">
+        <p><b>{{ r.label }}:</b> {{ k.force_text }}</p>
+        <div class="ha-row"><button type="button" class="ha-btn ha-primary" data-ha-force-send>Send anyway</button><button type="button" class="ha-btn" data-ha-wait>Wait</button></div>
+      </div>
+    </div>
+    {% endif %}
     {% if r.cap %}<div class="ha-cap"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg>{{ r.cap }}</div>{% endif %}
   </div>
   {% endfor %}
@@ -49,10 +58,4 @@
     <button type="button" class="ha-btn ha-btn-text" data-ha-cancel>Cancel</button>
     <span class="ha-result" aria-live="polite"></span>
   </div>
-  {% if k.force_text %}
-  <div class="ha-pop" data-ha-forcebox hidden role="dialog" aria-label="Send anyway">
-    <p>{{ k.force_text }}</p>
-    <div class="ha-row"><button type="button" class="ha-btn ha-primary" data-ha-force-send>Send anyway</button><button type="button" class="ha-btn" data-ha-wait>Wait</button></div>
-  </div>
-  {% endif %}
 </section>

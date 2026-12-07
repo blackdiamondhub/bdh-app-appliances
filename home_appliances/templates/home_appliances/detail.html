@@ -15,7 +15,7 @@
     <h2>{{ c.name }}</h2>
     {% include "home_appliances/_pill.html" with p=c.pill %}
     <span class="ha-grow"></span>
-    {% if c.as_of %}<span class="ha-asof">{{ c.as_of }}</span>{% endif %}
+    {% if c.as_of %}<span class="ha-asof">{% if c.as_of_clock %}<span class="ha-asof-ic"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg>{{ c.as_of }}</span>{% else %}{{ c.as_of }}{% endif %}</span>{% endif %}
   </div>
   {% if unreachable %}
   <div class="ha-note ha-note-warn" role="status"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg><span class="ha-grow">Can't reach the hub right now. Trying again.</span></div>
@@ -66,8 +66,8 @@
           </div>
         </div>
         {% for ch in charts %}
-        <figure class="ha-chartbox" data-chart="{{ ch.id }}">
-          {% if charts|length > 1 or ch.out.band_title %}<figcaption class="ha-ctitle">{{ ch.title }}{% if ch.out.band_title %}<span class="ha-muted"> · {{ ch.out.band_title }} below</span>{% endif %}</figcaption>{% endif %}
+        <figure class="ha-chartbox{% if ch.out.empty %} ha-chart-empty{% endif %}" data-chart="{{ ch.id }}">
+          <figcaption class="ha-ctitle">{{ ch.title }}<span class="ha-muted ha-cnote">{% if ch.out.empty %} · {{ ch.out.note }}{% elif ch.out.band_title %} · {{ ch.out.band_title }} below{% endif %}</span></figcaption>
           <div class="ha-readout" aria-live="polite"></div>
           <div class="ha-svg" data-points="{{ ch.points }}">{% if ch.out %}{{ ch.out.svg|safe }}{% else %}<p class="ha-muted">Can't load history right now.</p>{% endif %}</div>
         </figure>

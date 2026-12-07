@@ -6,7 +6,7 @@
     <div class="ha-inc-title">{{ i.title }}</div>
     {% if i.text and i.text != i.title %}<div class="ha-muted">{{ i.text }}</div>{% endif %}
     {% if i.due %}<div class="ha-muted">{{ i.due }}</div>{% endif %}
-    {% if i.hidden_line %}<div class="ha-muted ha-small">{{ i.hidden_line }}</div>{% endif %}
+    {% if i.hidden_line %}<div class="ha-hidden-line">{% if i.hidden_line.since %}<span>{{ i.hidden_line.since }}<span class="ha-dot"> ·</span></span>{% endif %}{% include "home_appliances/_nav.html" with l=i.hidden_line.link %}</div>{% endif %}
     {% if i.acked %}<div class="ha-muted ha-small">{{ i.acked }}</div>{% endif %}
   </div>
   <div class="ha-inc-actions">

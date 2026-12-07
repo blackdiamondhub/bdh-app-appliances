@@ -171,6 +171,7 @@ a.ha-card:hover, a.ha-card:focus-visible { border-color: var(--accent2); }
 .ha-chip.ha-sel:disabled { opacity: 1; }
 .ha-budget { display: flex; gap: 8px 16px; align-items: center; flex-wrap: wrap; color: var(--muted); font-size: 18px; margin-top: 10px; }
 .ha-cap { display: flex; gap: 8px; align-items: center; color: var(--amber-text); font-size: 18px; margin-top: 10px; }
+.ha-asof-ic { display: inline-flex; gap: 8px; align-items: center; }
 .ha-stay { display: flex; gap: 8px; align-items: center; color: var(--check); margin-top: 18px; }
 .ha-sendrow { display: flex; gap: 16px; align-items: center; margin-top: 22px; flex-wrap: wrap; }
 .ha-sendrow[hidden], .ha-stay[hidden], .ha-scald[hidden] { display: none; }
@@ -178,9 +179,18 @@ a.ha-card:hover, a.ha-card:focus-visible { border-color: var(--accent2); }
 .ha-result.ha-tone-bad { color: var(--critical); } .ha-result.ha-tone-warn { color: var(--check); }
 .ha-override { background: var(--amber-bg); border: 1px solid var(--amber-line); border-radius: 14px; padding: 16px 20px; margin-bottom: 18px; }
 .ha-override p { margin: 0 0 12px; color: var(--amber-text); }
-.ha-pop { margin-top: 14px; background: var(--card2); border: 1px solid var(--accent2); border-radius: 14px; padding: 16px 20px; max-width: 640px; }
-.ha-pop p { margin-bottom: 12px; }
+/* Send anyway: on the wall, a box anchored under its own button (caret at the button); on a phone, a bottom
+   sheet over a dimmed backdrop like How-to (ux finding 8). */
+.ha-pop { margin-top: 12px; display: flex; justify-content: flex-start; }
 .ha-pop[hidden] { display: none; }
+.ha-pop-scrim { display: none; }
+.ha-pop-box { position: relative; background: var(--card2); border: 1px solid var(--accent2); border-radius: 14px; padding: 16px 20px; max-width: 640px; }
+.ha-pop-box::before { content: ""; position: absolute; top: -8px; left: var(--caret, 40px); width: 14px; height: 14px;
+  background: var(--card2); border-left: 1px solid var(--accent2); border-top: 1px solid var(--accent2); transform: rotate(45deg); }
+.ha-pop p { margin-bottom: 12px; }
+.ha-pop p b { color: var(--text); }
+/* Night: the override's "Set back to …" stays a filled warm button with dark text (ux finding 11). */
+body.ha-body.theme-night .ha-override .ha-primary { background: var(--accent2); color: var(--sel-text) !important; border-color: var(--accent2); }
 
 /* History */
 .ha-hhead { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 6px; }
@@ -204,6 +214,13 @@ a.ha-card:hover, a.ha-card:focus-visible { border-color: var(--accent2); }
 .ha-chart .bgap { fill: rgba(255, 255, 255, .06); }
 .ha-chart .bt { fill: #0b1422; }
 .ha-chart .bt.dk { fill: #dbe4f0; }
+.ha-chart .bt.gp { fill: var(--muted); }
+.ha-chart .bgapbk { fill: var(--card); }
+.ha-chart .bt.cur { font-weight: 700; }
+/* An empty chart is one row: "Efficiency · No data in the last 24 hours" (ux finding 6). */
+.ha-chart-empty .ha-readout, .ha-chart-empty .ha-svg { display: none; }
+.ha-chart-empty .ha-ctitle { min-height: 48px; display: flex; align-items: center; }
+.ha-cnote { font-weight: 400; white-space: pre-wrap; } /* keeps the space before the dot in a flex title */
 .ha-chart .bar { fill: var(--accent); }
 .ha-chart .bar.unk { fill: var(--dim); }
 .ha-chart .xh { stroke: var(--text); stroke-width: 1.5; stroke-dasharray: 3 3; }
@@ -230,6 +247,18 @@ table.ha-changes td.ha-r { white-space: nowrap; }
 /* Empty */
 .ha-empty { text-align: center; padding: 80px 20px; color: var(--muted); }
 .ha-empty-big { font-size: 30px; color: var(--text); margin-bottom: 8px !important; }
+/* The hub is down and nothing is cached: one centred state (ux finding 3). */
+.ha-down { min-height: 60vh; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 10px; color: var(--muted); padding: 40px 20px; }
+.ha-down .ha-ic { width: 44px; height: 44px; color: var(--amber-text); }
+.ha-down .ha-empty-big { margin: 0 !important; }
+.ha-down .ha-btn { min-height: 48px; margin-top: 14px; }
+/* "Since 8:57 AM · 1 more alert about this on the hub ›" under an incident (ux finding 16). */
+.ha-hidden-line { font-size: 16px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; }
+.ha-hidden-line .ha-link { font-size: 16px; }
+@media (max-width: 600px) { /* stacked, so no dot is left hanging at a line end */
+  .ha-hidden-line { flex-direction: column; align-items: flex-start; }
+  .ha-hidden-line .ha-dot { display: none; }
+}
 
 /* Edit details */
 .ha-form { margin-top: 16px; }
@@ -299,7 +328,11 @@ table.ha-changes td.ha-r { white-space: nowrap; }
   .ha-qr { display: none; }
   .ha-sheet { place-items: end stretch; }
   .ha-sheet-box { width: 100%; border-radius: 18px 18px 0 0; max-height: 85vh; }
-  .ha-pop { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; border-radius: 18px 18px 0 0; max-width: none; margin: 0; }
+  .ha-pop { position: fixed; inset: 0; z-index: 1000; margin: 0; align-items: flex-end; }
+  .ha-pop-scrim { display: block; position: absolute; inset: 0; background: rgba(0, 0, 0, .55); }
+  .ha-pop-box { width: 100%; max-width: none; border-radius: 18px 18px 0 0; padding: 20px 16px 24px; }
+  .ha-pop-box::before { display: none; }
+  .ha-pop .ha-row .ha-btn { flex: 1 1 0; }
   /* Changes as cards */
   table.ha-changes thead { display: none; }
   table.ha-changes, table.ha-changes tbody, table.ha-changes tr, table.ha-changes td { display: block; width: 100%; }

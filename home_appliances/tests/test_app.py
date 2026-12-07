@@ -149,7 +149,7 @@ class Pages(SimpleTestCase):
             "found_one": ("Arctic found 1 more appliance.", "Review it in Settings → Connectors ›"),
             "stale_offline": ("Not updating · Last reading", "The Arctic connector isn't running."),
             "hub_unreachable": ("Can't reach the hub right now. Trying again.", "Heat pump 1"),
-            "hub_down": ("Can't reach the hub right now. Trying again.", ""),
+            "hub_down": ("Can't reach the hub right now.", "This page keeps trying by itself.", "Try now"),
             "hub_incident": ("Appliance history isn't saving", "Problem"),
         }
         for name, words in cases.items():
@@ -160,18 +160,18 @@ class Pages(SimpleTestCase):
 
     def test_detail_states(self):
         cases = {
-            ("incident_family_hidden_child", "arctic-hp2"): ["1 more alert about this is only on the hub. · 8:57 AM",
+            ("incident_family_hidden_child", "arctic-hp2"): ["Since 8:57 AM · 1 more alert about this on the hub ›",
                                                               "How-to", "Acknowledge"],
             ("incident_history_only", "arctic-hp1"): ["History is missing for 2 hours", "Acknowledge"],
             ("incident_acked", "arctic-hp2"): ["Acknowledged 9:57 AM by Stefan"],
             ("maintenance_due", "rheem-wh"): ["Maintenance", "Clean the air filter", "Due since Dec 1"],
             ("override_active", "rheem-wh"): ["Changed at the heater to Electric at 9:47 AM.", "Set back to Energy Saver",
                                               "Keep Electric"],
-            ("cap_reached", "rheem-wh"): ["Limit reached · try at 1:27 PM"],
+            ("cap_reached", "rheem-wh"): ["Limit reached · next mode change at 1:27 PM"],
             ("control_stopped", "rheem-wh"): ["The Rheem connector isn't running.", "Settings → Apps ›"],
             ("sp_like", "rheem-wh"): ["3 of 4 mode changes left today", "Send anyway", "Not shown to guests",
                                       "Recent changes", "Rheem ProTerra 50 gal", "Mode changed at the heater"],
-            ("sp_like", "petkit-cat"): ["Open PetKit ›", "Food low", "7:30 AM"],
+            ("sp_like", "petkit-cat"): ["Feeding, schedules and portions are in PetKit ›", "Food", "7:30 AM"],
             ("imperial", "rheem-wh"): ["°F"],
         }
         for (name, key), words in cases.items():
@@ -220,8 +220,8 @@ class Pages(SimpleTestCase):
                 with self.subTest(fixture=name, role=role):
                     if not bad:
                         continue
-                    named = [c for c in bad if f"{c['name']}:" in s["sub"]]
-                    more = re.search(r"And (\d+) more\.", s["sub"])
+                    named = [c for c in bad if (f"{c['name']}:" if role == ADMIN else c["name"]) in s["sub"]]
+                    more = re.search(r"(?:And|and) (\d+) more\.", s["sub"])
                     self.assertEqual(len(named) + (int(more.group(1)) if more else 0), len(bad), s["sub"])
 
     def test_no_calm_banner_or_tile_while_a_hub_incident_is_open(self):
@@ -281,6 +281,8 @@ class Pages(SimpleTestCase):
                     self.assertEqual(resp.status_code, 200)
                     out = json.loads(resp.content)
                     self.assertTrue(out["svg"].startswith("<svg"))
+                    self.assertEqual({c["id"] for c in out["charts"]}, {c["id"] for c in charts.CHARTS[
+                        present._base_type(present.find(hubdata.FixtureHub("sp_like", now=NOW).view(ADMIN), key))]})
                     self.assertTrue(all({"x", "t"} <= set(p) for p in out["points"]))
         self.assertEqual(self.call(views.chart, "sp_like", ADMIN, "arctic-hp1", id="water", range="1y").status_code, 400)
         with self.assertRaises(Http404):
@@ -291,6 +293,144 @@ class Pages(SimpleTestCase):
     def test_rev(self):
         self.assertEqual(json.loads(self.call(views.rev, "sp_like").content)["rev"], 41)
         self.assertTrue(json.loads(self.call(views.rev, "hub_down").content)["unreachable"])
+
+
+    # -- UX round 1 (d405aa6): one test per class -----------------------------------------------------------
+    def test_routine_maintenance_is_said_but_keeps_the_pill_good(self):
+        for name in ("maintenance_due", "sp_like"):
+            with self.subTest(fixture=name):
+                ov = present.overview(hubdata.FixtureHub(name, now=NOW).view(ADMIN), ADMIN)
+                c = next(c for c in ov["cards"] if c["key"] == "rheem-wh")
+                self.assertEqual(c["verdict"], "good")
+                self.assertEqual(c["pill"]["word"], "Good")
+                self.assertEqual(c["headline"], "Routine maintenance: clean the air filter.")
+
+    def test_unreachable_with_cached_values_says_how_old_and_disables_controls(self):
+        body = self.page(views.index, "hub_unreachable")
+        self.assertIn("Last reading 10:25 AM", visible_text(body))
+        self.assertIn('class="ha-asof-ic"', body)
+        self.assertNotIn("As of ", visible_text(body), "cached values never look live")
+        detail = self.page(views.detail, "hub_unreachable", ADMIN, "rheem-wh")
+        self.assertIn("Can't change it right now: can't reach the hub.", visible_text(detail))
+        ctl = detail.split('aria-label="Controls"')[1].split("</section>")[0]
+        for tag in re.findall(r"<button\b[^>]*>", ctl):
+            if "data-ha-send" in tag or "data-ha-cancel" in tag or "data-ha-wait" in tag or "data-ha-force-send" in tag:
+                continue
+            self.assertIn("disabled", tag, tag)
+        self.assertNotIn("Send anyway", visible_text(ctl))
+
+    def test_hub_down_with_nothing_cached_is_one_centred_state(self):
+        for view, args in ((views.index, ()), (views.detail, ("arctic-hp1",))):
+            for role in (ADMIN, GUEST):
+                with self.subTest(view=view.__name__, role=role):
+                    body = self.page(view, "hub_down", role, *args)
+                    text = visible_text(body)
+                    self.assertIn('class="ha-down"', body)
+                    self.assertIn("data-ha-retry", body)
+                    self.assertIn('data-down="1"', body)
+                    for w in ("Can't reach the hub right now.", "This page keeps trying by itself.", "Try now"):
+                        self.assertIn(w, text)
+                    self.assertNotIn("Trying again.", text, "one message, not a banner over an empty page")
+                    self.assertNotIn("ha-card", body)
+
+    def test_urgent_worst_verdict_says_attention_now(self):
+        """The title follows the worst verdict: Urgent says "needs attention now"; nothing else does."""
+        ov = present.overview(hubdata.FixtureHub("urgent_unshared", now=NOW).view(ADMIN), ADMIN)
+        self.assertEqual(ov["summary"]["big"], "Water heater needs attention now")
+        cards = [{"name": "Water heater", "verdict": "critical", "headline": "", "stale": False},
+                 {"name": "Heat pump 2", "verdict": "check", "headline": "", "stale": False},
+                 {"name": "Deck lights", "verdict": "good", "headline": "", "stale": False}]
+        self.assertEqual(present.summary(cards, ADMIN)["big"], "2 appliances need attention now")
+        for name in hubdata.fixture_names():
+            for role in (ADMIN, GUEST):
+                try:
+                    view = hubdata.FixtureHub(name, now=NOW).view(role)
+                except hubdata.HubUnavailable:
+                    continue
+                ov = present.overview(view, role)
+                if not ov["summary"] or not ov["cards"]:
+                    continue
+                worst = ov["cards"][0]["verdict"]
+                with self.subTest(fixture=name, role=role):
+                    if worst == "critical":
+                        self.assertRegex(ov["summary"]["big"], r"needs? attention now$")
+                    else:
+                        self.assertNotIn("attention now", ov["summary"]["big"])
+
+    def test_guest_banner_names_without_verdict_words(self):
+        s = present.overview(hubdata.FixtureHub("sp_like", now=NOW).view(GUEST), GUEST)["summary"]
+        self.assertEqual(s["sub"], "Cat feeder and Heat pump 2. Everything else is working normally.")
+        one = present.summary([{"name": "Deck lights", "verdict": "good", "headline": "", "stale": False}], GUEST)
+        self.assertEqual(one["big"], "Everything is working normally")
+        self.assertEqual(one["sub"], "", "no second line repeating the title")
+        self.assertNotIn("It's working normally", visible_text(self.page(views.index, "vendor_link", GUEST)))
+
+    def test_hard_cap_is_one_line_and_hides_send_anyway(self):
+        body = self.page(views.detail, "cap_reached", ADMIN, "rheem-wh")
+        mode = body.split('data-control="mode"')[1].split('data-control="setpoint"')[0]
+        text = visible_text(mode)
+        self.assertIn("Limit reached · next mode change at 1:27 PM", text)
+        self.assertNotIn("0 of 4", text)
+        self.assertNotIn("Send anyway", text)
+        self.assertNotIn("data-ha-forcebox", mode)
+
+    def test_send_anyway_confirm_sits_with_its_own_control(self):
+        body = self.page(views.detail, "sp_like", ADMIN, "rheem-wh")
+        for name, label in (("mode", "Mode"), ("setpoint", "Temperature")):
+            with self.subTest(control=name):
+                row = body.split(f'class="ha-ctl" data-control="{name}"')[1].split('class="ha-ctl"')[0]
+                self.assertIn(f'data-ha-force="{name}"', row)
+                box = row.split(f'data-ha-forcebox="{name}"')[1]
+                self.assertIn("ha-pop-scrim", box, "the phone sheet has a dimmed backdrop")
+                self.assertIn(f"<b>{label}:</b>", box)
+        self.assertEqual(body.count("data-ha-forcebox="), 2, "one confirm per control, none at the panel's end")
+
+    def test_type_facts_never_repeat_the_big_reading(self):
+        hub = hubdata.FixtureHub("sp_like", now=NOW)
+        view = hub.view(ADMIN)
+        u = hub_units.units(view["units"])
+        feeder = [f["label"] for f in present.now_facts(present.find(view, "petkit-cat"), u, TZ)]
+        self.assertEqual(feeder, ["Food"])
+        self.assertEqual(present.now_facts(present.find(view, "govee-deck"), u, TZ), [])
+        text = visible_text(self.page(views.detail, "sp_like", ADMIN, "petkit-cat"))
+        self.assertNotIn("Open PetKit", text)
+        self.assertIn("Feeding, schedules and portions are in PetKit ›", text)
+
+    def test_hidden_children_link_to_hub_alerts(self):
+        body = self.page(views.detail, "incident_family_hidden_child", ADMIN, "arctic-hp2")
+        line = body.split('class="ha-hidden-line"')[1].split("</div>")[0]
+        self.assertIn('data-bdh-nav="hub_alerts"', line)
+        self.assertIn("Since 8:57 AM", visible_text(line))
+        css = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.css").read_text()
+        self.assertIn('class="ha-dot"', line, "the separator can be dropped when the line stacks")
+        self.assertRegex(css, r"max-width: 600px\) \{[^@]*\.ha-hidden-line \.ha-dot \{ display: none")
+
+    def test_every_nav_target_is_one_the_hub_resolves(self):
+        """``data-bdh-nav`` names resolve through the hub's navigation list (plan §3.3, M8a-1): a new name
+        needs the hub side too, so it must be added here on purpose."""
+        known = {"hub_settings_connectors", "hub_settings_apps", "hub_app", "appliances_manual", "hub_alerts"}
+        seen = set()
+        for name in hubdata.fixture_names():
+            for role in (ADMIN, GUEST):
+                pages = [self.page(views.index, name, role)]
+                for key in self.keys(name, role):
+                    pages.append(self.page(views.detail, name, role, key))
+                for body in pages:
+                    seen |= set(re.findall(r'data-bdh-nav="([^"]+)"', body))
+        self.assertLessEqual(seen, known)
+        self.assertIn("hub_alerts", seen)
+
+    def test_empty_chart_collapses_to_one_line(self):
+        body = self.page(views.detail, "sp_like", ADMIN, "arctic-hp2", tab="history")
+        box = body.split('data-chart="cop"')[1].split("</figure>")[0]
+        self.assertIn("Efficiency · No data in the last 24 hours", visible_text(box))
+        self.assertIn("ha-chart-empty", body.split('data-chart="cop"')[0].rsplit("<figure", 1)[1])
+        self.assertNotIn("<svg", box)
+        css = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.css").read_text()
+        self.assertRegex(css, r"\.ha-cnote \{[^}]*white-space: pre", "a flex title drops the space before the dot")
+        out = json.loads(self.call(views.chart, "sp_like", ADMIN, "arctic-hp2", range="7d", w="900").content)
+        cop = next(c for c in out["charts"] if c["id"] == "cop")
+        self.assertEqual((cop["empty"], cop["note"], cop["svg"]), (True, "No data in the last 7 days", ""))
 
 
 class Charts(SimpleTestCase):
@@ -313,7 +453,11 @@ class Charts(SimpleTestCase):
 
     def test_empty_one_and_many_points(self):
         empty = self.render(lambda s, u, st: [])
-        self.assertIn("No data", visible_text(empty["svg"]))
+        self.assertTrue(empty["empty"])
+        self.assertEqual(empty["svg"], "")
+        self.assertEqual(empty["note"], "No data in the last 24 hours")
+        all_gap = self.render(lambda s, u, st: [[s.timestamp() + i * 600, None] for i in range(100)])
+        self.assertTrue(all_gap["empty"], "a series that is all gaps is no line")
         one = self.render(lambda s, u, st: [[u.timestamp() - 60, 3.0]])
         self.assertTrue(one["svg"].startswith("<svg"))
         many = self.render(lambda s, u, st: [[s.timestamp() + i * 17, (i % 50) / 5.0] for i in range(5000)])
@@ -439,6 +583,80 @@ class Charts(SimpleTestCase):
                 for sensors, _lbl in c.get("lines", ()):
                     for s in sensors:
                         self.assertIn(s, labels.SENSOR_LABELS[contract], (contract, s))
+
+
+    def test_stacked_charts_share_one_plot_width(self):
+        """Times line up down the stack: every drawn chart of a page has the same left and right plot edge."""
+        hub = hubdata.FixtureHub("sp_like", now=NOW)
+        view = hub.view(ADMIN)
+        a = present.find(view, "arctic-hp1")
+        for width, phone in ((820, False), (1200, False), (601, False), (390, True)):
+            for rng in ("24h", "30d"):
+                with self.subTest(width=width, phone=phone, range=rng):
+                    outs = [o for o in charts.render_all(hub, a, view, rng, width, phone) if not o["empty"]]
+                    self.assertGreater(len(outs), 1)
+                    edges = {(re.search(r'data-x0="([\d.]+)"', o["svg"]).group(1),
+                              re.search(r'data-x1="([\d.]+)"', o["svg"]).group(1)) for o in outs}
+                    self.assertEqual(len(edges), 1, edges)
+                    for o in outs:  # the shared edges still leave room for every label
+                        for x, text in re.findall(r'<text class="(?:lab\d|ax2)" x="([\d.]+)"[^>]*>([^<]+)<', o["svg"]):
+                            self.assertLessEqual(float(x) + len(text) * 17 * 0.56, width + 1, text)
+
+    def test_render_all_asks_the_hub_once_per_series(self):
+        calls = []
+
+        class Hub:
+            def series(self, key, sensor, since, until, step):
+                calls.append(sensor)
+                return [[since.timestamp() + i * step, 3.0 + i % 4] for i in range(100)]
+
+            def segments(self, *a):
+                return []
+
+            def feeds(self, *a):
+                return []
+        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
+        charts.render_all(Hub(), a, view, "24h", 820)
+        self.assertEqual(len(calls), len(set(calls)))
+
+    def test_band_says_no_data_and_the_current_value_at_its_end(self):
+        hub = hubdata.FixtureHub("sp_like", now=NOW)
+        view = hub.view(ADMIN)
+        a = present.find(view, "rheem-wh")
+        for width, phone in ((820, False), (390, True)):
+            with self.subTest(width=width):
+                out = charts.render(hub, a, view, "tank", "24h", width, phone)
+                svg = out["svg"]
+                x1 = float(re.search(r'data-x1="([\d.]+)"', svg).group(1))
+                cur = re.search(r'<text class="bt cur[^"]*" x="([\d.]+)"[^>]*text-anchor="end"[^>]*>([^<]+)<', svg)
+                self.assertIsNotNone(cur, "the current mode is labelled")
+                self.assertEqual(cur.group(2), "Electric")
+                self.assertAlmostEqual(float(cur.group(1)), x1 - 6, places=0)
+
+        class Hub:
+            def series(self, key, sensor, since, until, step):
+                return [[since.timestamp() + i * step, 50.0] for i in range(100)]
+
+            def segments(self, key, sensor, since, until):
+                mid = since.timestamp() + (until - since).total_seconds() / 2
+                return [[since.timestamp(), mid, None], [mid, until.timestamp(), "eco"]]
+
+            def feeds(self, *a):
+                return []
+        b = {"key": "k", "type": "water_heater/1", "values": {}, "history": {}}
+        v = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [b]}
+        svg = charts.render(Hub(), b, v, "tank", "24h", 820)["svg"]
+        self.assertIn('class="bt gp"', svg)
+        self.assertIn(">No data<", svg.split('class="bgap"')[1])
+
+    def test_approximate_readings_stay_approximate_at_the_line_end(self):
+        hub = hubdata.FixtureHub("sp_like", now=NOW)
+        view = hub.view(ADMIN)
+        out = charts.render(hub, present.find(view, "rheem-wh"), view, "tank", "24h", 1200)
+        self.assertIn("Hot water about 70%", visible_text(out["svg"]))
+        self.assertRegex(out["points"][-1]["t"], r"Hot water \d+% ", "the tap readout stays exact")
+        self.assertNotIn("about", out["points"][-1]["t"])
 
 
 class Words(SimpleTestCase):

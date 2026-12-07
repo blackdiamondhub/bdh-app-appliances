@@ -154,6 +154,16 @@ def maintenance_due(a):
                for i in a.get("incidents") or ())
 
 
+def maintenance_headline(a):
+    """"Routine maintenance: clean the air filter." from the first open maintenance item."""
+    for i in a.get("incidents") or ():
+        if i.get("severity") == "maintenance" and i.get("state", "open") == "open":
+            what = (i.get("title") or i.get("headline") or "").strip().rstrip(".")
+            if what:
+                return f"Routine maintenance: {what[:1].lower()}{what[1:]}."
+    return "Routine maintenance is due."
+
+
 def needs_look(a):
     return shown_verdict(a) != "good"
 
@@ -237,12 +247,10 @@ def now_facts(a, u, tz):
                 ("Efficiency", "cop")]
         return [_fact(lbl, value_text(t, s, _val(a, s), u)) for lbl, s in rows]
     if t == "lights/1":
-        return [_fact("Brightness", value_text(t, "brightness_pct", _val(a, "brightness_pct"), u))]
+        return []  # on/off and the level are the big reading; no Brightness cell under it (ux finding 15)
     if t == "pet_feeder/1":
-        fed = _val(a, "last_fed_at")
-        out = [_fact("Last fed", value_text(t, "last_fed_at", fed, u, tz)),
-               _fact("Portions", value_text(t, "last_fed_portions", _val(a, "last_fed_portions"), u)),
-               _fact("Food", "Low" if _val(a, "food_low") else ("OK" if _val(a, "food_low") is False else DASH),
+        # Last fed and portions are the big reading; Food is the one fact that isn't (ux finding 14).
+        out = [_fact("Food", "Low" if _val(a, "food_low") else ("OK" if _val(a, "food_low") is False else DASH),
                      warn=bool(_val(a, "food_low")))]
         if _val(a, "feeding"):
             out.append(_fact("", "Feeding now"))
@@ -293,7 +301,7 @@ def card(a, view, u, tz, role):
         "key": a["key"], "name": a.get("name") or meta["title"], "type": t, "glyph": meta["glyph"],
         "verdict": verdict, "pill": pill(verdict), "big_v": big_v, "big_u": big_u,
         "facts": card_facts(a, u, tz), "stale": False, "headline": "", "lines": [], "action": None, "vendor_line": None,
-        "spark": None, "as_of": f"As of {clock(last, tz)}" if last else "", "show_values": True,
+        "spark": None, "as_of": f"As of {clock(last, tz)}" if last else "", "as_of_clock": False, "show_values": True,
     }
     if role == GUEST:
         out["headline"] = a.get("guest_headline") or labels.GUEST_HEADLINES.get(verdict, "")
@@ -322,8 +330,12 @@ def card(a, view, u, tz, role):
                                  "link": nav("hub_settings_apps", "Settings → Apps ›")})
     if out["show_values"] and not a.get("values"):
         out.update(big_v=DASH, big_u="", facts=[], headline=out["headline"] or "Waiting for its first reading.")
-    if role == ADMIN and verdict == "good" and maintenance_due(a) and not out["headline"]:
-        out["headline"] = "Maintenance due."
+    if role == ADMIN and verdict == "good" and maintenance_due(a):
+        # Routine upkeep, not a fault: the pill stays Good and the headline says what to do (ux finding 1).
+        out["headline"] = maintenance_headline(a)
+    if view.get("unreachable") and last and out["as_of"]:
+        # Cached values while the hub can't be reached: say how old they are, with the clock glyph.
+        out.update(as_of=f"Last reading {clock(last, tz)}", as_of_clock=True)
     # One action on the card: lights' Turn on/off (ux §2.2), only when the viewer may use it.
     if t == "lights/1" and verdict == "good":
         power = (a.get("controls") or {}).get("power")
@@ -388,15 +400,24 @@ def summary(cards, role, hub=()):
         return {"pill": pill(_hub_verdict(h)), "big": "The hub needs a look", "sub": f"{title}.{more}{tail}"}
     if not bad:
         maint = [c for c in cards if c.get("maint")]
+        # One appliance and all good: the title says it all (no "It's working normally." under it).
         sub = f"{maint[0]['name']}: maintenance due." if maint and role == ADMIN else (
-            "All appliances are working normally." if len(cards) > 1 else "It's working normally.")
+            "All appliances are working normally." if len(cards) > 1 else "")
         return {"pill": pill("good"), "big": "Everything is working normally", "sub": sub}
     worst = bad[0]
     n = len(bad)
-    big = f"{n} appliance needs a look" if n == 1 else f"{n} appliances need a look"
-    line = " ".join(_says(c, role) for c in bad[:2])
-    if n > 2:
-        line += f" And {n - 2} more."
+    if worst["verdict"] == "critical":
+        big = f"{worst['name']} needs attention now" if n == 1 else f"{n} appliances need attention now"
+    else:
+        big = f"{n} appliance needs a look" if n == 1 else f"{n} appliances need a look"
+    if role == GUEST:
+        # Guests get names only (the pills say how bad): "Cat feeder and Heat pump 2."
+        names = [c["name"] for c in bad[:2]]
+        line = (" and ".join(names) if n <= 2 else f"{names[0]}, {names[1]} and {n - 2} more") + "."
+    else:
+        line = " ".join(_says(c, role) for c in bad[:2])
+        if n > 2:
+            line += f" And {n - 2} more."
     if hub:
         line += " The hub needs a look too."
     elif len(cards) > n:
@@ -451,9 +472,12 @@ def incident_row(i, tz, now):
         row["acked"] = f"Acknowledged {when(i['acknowledged_at'], now, tz)}{by}"
     for h in i.get("hidden") or ():
         row["hidden"].append(h)
-    if i.get("hidden_text"):
-        at = f" · {when(i['hidden_at'], now, tz)}" if i.get("hidden_at") else ""
-        row["hidden_line"] = f"{i['hidden_text']}{at}"
+    if i.get("hidden_text") or i.get("hidden_count") or i.get("hidden"):
+        # Children the app can't see stay on the hub: say how many, link to hub Alerts (ux finding 16).
+        n = i.get("hidden_count") or len(i.get("hidden") or ()) or 1
+        since = i.get("hidden_at") or i.get("opened_at")
+        row["hidden_line"] = {"since": f"Since {clock(since, tz)}" if since else "",
+                              "link": nav("hub_alerts", f"{n} more alert{'' if n == 1 else 's'} about this on the hub ›")}
     guide = i.get("guide")
     if guide:
         row["guide"] = {"title": guide.get("title") or row["title"], "qr": _qr_svg(guide.get("url")),
@@ -492,6 +516,18 @@ def _note(state, a, noun):
     return out
 
 
+def _limits(c, enabled, role, tz, what):
+    """The daily-limit line of one control. At the hard cap it's one line, "Limit reached · next mode change
+    at 1:27 PM", with no count above it and no Send anyway (ux finding 10, ruling Q1)."""
+    if not enabled:
+        return {"budget": "", "soft": False, "cap": ""}
+    if c.get("cap"):
+        at = c.get("next_allowed_at")
+        return {"budget": "", "soft": False,
+                "cap": f"Limit reached · next {what} change at {clock(at, tz)}" if at else "Limit reached for today"}
+    return {"budget": c.get("budget", ""), "soft": bool(c.get("soft") and role == ADMIN), "cap": ""}
+
+
 def controls(a, view, u, tz, role, unreachable=False):
     """The Controls section (M3 behaviour and words), or None. Admin: disabled with the note when it
     can't be used. Guest: only guest-shared controls, and none at all when they can't be used."""
@@ -528,9 +564,7 @@ def controls(a, view, u, tz, role, unreachable=False):
                 "name": "mode", "kind": "segment", "label": "Mode",
                 "options": [{"value": v, "label": labels.MODE_WORDS[v], "line": labels.MODE_LINES[v],
                              "reported": v == mode} for v in labels.MODE_ORDER],
-                "budget": c.get("budget", "") if enabled else "",
-                "soft": bool(enabled and c.get("soft") and not c.get("cap") and role == ADMIN),
-                "cap": f"Limit reached · try at {clock(c['next_allowed_at'], tz)}" if enabled and c.get("cap") and c.get("next_allowed_at") else "",
+                **_limits(c, enabled, role, tz, "mode"),
             })
         if "setpoint" in ctls:
             c = ctls["setpoint"]
@@ -541,9 +575,7 @@ def controls(a, view, u, tz, role, unreachable=False):
                 "value": sp, "text": value_text(t, "setpoint", sp, u), "lo": grid["lo"], "hi": grid["hi"],
                 "step": grid["step"], "imperial": u.imperial, "unit": u.temp_unit,
                 "scald": f"Scald risk above {u.temp_text(49)}", "scald_c": 49,
-                "budget": c.get("budget", "") if enabled else "",
-                "soft": bool(enabled and c.get("soft") and not c.get("cap") and role == ADMIN),
-                "cap": f"Limit reached · try at {clock(c['next_allowed_at'], tz)}" if enabled and c.get("cap") and c.get("next_allowed_at") else "",
+                **_limits(c, enabled, role, tz, "temperature"),
             })
         if "vacation" in ctls:
             out["rows"].append({"name": "vacation", "kind": "switch", "label": "Vacation",
@@ -659,7 +691,7 @@ def detail(a, view, role):
     vendor = a.get("vendor")
     if vendor and t == "pet_feeder/1":
         out["vendor"] = {"text": "Feeding, schedules and portions are in", "link": nav(
-            vendor.get("nav", "hub_app"), f"Open {vendor['title']} ›", vendor.get("args", ()))}
+            vendor.get("nav", "hub_app"), f"{vendor['title']} ›", vendor.get("args", ()))}
     elif vendor and t == "lights/1":
         out["vendor"] = {"text": "Patterns and colours are in", "link": nav(
             vendor.get("nav", "hub_app"), f"{vendor['title']} ›", vendor.get("args", ()))}

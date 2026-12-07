@@ -160,31 +160,57 @@ def _frame(width, height, phone):
     return {"x0": x0, "x1": x1, "top": top, "axis_font": axis_font, "label_font": label_font}
 
 
+def _band_colour(v):
+    """``(fill, dark)``: the segment's colour and whether its text needs the light ink."""
+    if isinstance(v, bool):
+        return ("#f2c46d", False) if v else ("#3a4a66", True)
+    if v == "off":
+        return "#3a4a66", True
+    return labels.BAND_COLOURS.get(v, "#7cc4ff"), False
+
+
 def _band_svg(segments, since, until, f, y, h, sensor, phone):
+    """The band under the axis. Gaps say "No data"; the current value is labelled at the band's right end
+    (like the lines' end labels), on a tag of its own colour when its segment is too short for the word."""
     span = (until - since).total_seconds()
-    out = []
     pw = f["x1"] - f["x0"]
+    size = 13 if phone else 14
+    items = []
     for t0, t1, v in segments:
         x = f["x0"] + (t0 - since.timestamp()) / span * pw
         w = max(0.0, (t1 - t0) / span * pw)
-        if w < 0.5:
-            continue
+        if w >= 0.5:
+            items.append((x, w, v))
+    out, words = [], []
+    for x, w, v in items:
         if v is None:
             out.append(f'<rect class="bgap" x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}"/>')
+            words.append((x, w, "No data", "gp"))
             continue
-        colour = labels.BAND_COLOURS.get(v, "#7cc4ff") if not isinstance(v, bool) else None
-        dark = False
-        if isinstance(v, bool):
-            colour = "#f2c46d" if v else "#3a4a66"
-            dark = not v
-        if v == "off":
-            dark = True
-            colour = "#3a4a66"
+        colour, dark = _band_colour(v)
         out.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}" fill="{colour}"/>')
-        word = _band_word(sensor, v)
-        size = 13 if phone else 14
-        if word and w > len(word) * size * 0.58 + 10:
-            out.append(f'<text class="bt{" dk" if dark else ""}" x="{x + 6:.1f}" y="{y + h / 2 + size * 0.36:.1f}" '
+        words.append((x, w, _band_word(sensor, v), "dk" if dark else ""))
+    # The current value: the last segment, if it reaches the end of the range.
+    tag_left = f["x1"] + 1
+    if items and items[-1][0] + items[-1][1] >= f["x1"] - 1:
+        x, w, v = items[-1]
+        word, ink = words[-1][2], words[-1][3]
+        if word:
+            tw = len(word) * size * 0.58 + 12
+            tag_left = f["x1"] - tw
+            if tw > w:  # the segment is shorter than its word: a tag in its colour, over the older segments
+                fill = "rgba(255, 255, 255, .06)" if v is None else _band_colour(v)[0]
+                cls = ' class="bgap"' if v is None else f' fill="{fill}"'
+                out.append(f'<rect{cls} x="{tag_left:.1f}" y="{y}" width="{tw:.1f}" height="{h}"/>')
+                if v is None:  # a gap tag sits on a solid backing so the older colour doesn't show through
+                    out.insert(len(out) - 1, f'<rect class="bgapbk" x="{tag_left:.1f}" y="{y}" width="{tw:.1f}" height="{h}"/>')
+            out.append(f'<text class="bt cur{" " + ink if ink else ""}" x="{f["x1"] - 6:.1f}" '
+                       f'y="{y + h / 2 + size * 0.36:.1f}" text-anchor="end" font-size="{size}">{escape(word)}</text>')
+        words = words[:-1]
+    for x, w, word, ink in words:
+        need = len(word) * size * 0.58 + 10
+        if word and w > need and x + need < tag_left:
+            out.append(f'<text class="bt{" " + ink if ink else ""}" x="{x + 6:.1f}" y="{y + h / 2 + size * 0.36:.1f}" '
                        f'font-size="{size}">{escape(word)}</text>')
     return "".join(out)
 
@@ -252,8 +278,12 @@ def _scales(series):
     return scales
 
 
-def render(hub, a, view, chart_id, range_key, width, phone=False):
-    """``{"svg", "points", "title", "aria"}`` for one chart of appliance ``a`` (a ``view`` item)."""
+def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None):
+    """``{"svg", "points", "title", "aria", "empty", "note", "x0", "x1"}`` for one chart of appliance ``a``.
+
+    ``geometry`` (``{"x0", "x1"}``) forces the plot's left and right edges, so stacked charts line up
+    (``render_all``). A chart with nothing to draw is ``empty`` with a one-line ``note`` and no SVG.
+    """
     contract = present._base_type(a)
     spec = _spec(contract, chart_id)
     title_r, span, step = RANGES[range_key]
@@ -278,12 +308,16 @@ def render(hub, a, view, chart_id, range_key, width, phone=False):
                     break
             ts, vs = _bucket(raw, since.timestamp(), span.total_seconds(), MAX_POINTS)
             series.append({"label": lbl, "sensor": chosen, "t": ts, "raw": vs})
-        series = [s for s in series if s["t"]]
+        series = [s for s in series if any(v is not None for v in s["raw"])]  # all gaps is no line
         # Lines of one kind share one unit (85 W of power next to 6.9 kW of heat is one kW axis, not two).
         joint = [v for s in series for v in s["raw"]]
         for s in series:
             same_kind = all(labels.SENSOR_KIND.get(o["sensor"]) == labels.SENSOR_KIND.get(s["sensor"]) for o in series)
             s["v"], s["unit"] = _convert(s["sensor"], s["raw"], u, joint if same_kind else None)
+    if (feeds is not None and not feeds) or (feeds is None and not series):
+        what = "feeds" if feeds is not None else "data"
+        return {"svg": "", "points": [], "title": spec["title"], "aria": f"{spec['title']}, last {title_r}: no {what}",
+                "band_title": "", "empty": True, "note": f"No {what} in the last {title_r}", "x0": None, "x1": None}
     scales = _scales(series) if series else []
     f = _frame(width, plot_h, phone)
     # A second line in another unit gets its own axis on the right (never drawn against the first's).
@@ -293,7 +327,11 @@ def render(hub, a, view, chart_id, range_key, width, phone=False):
         r_w = round(max(len(_fmt(tv, series[1]["unit"], scales[1][3])) for tv in scales[1][2]) * f["axis_font"] * 0.58 + 12)
     for s in series:
         last = next((v for v in reversed(s["v"]) if v is not None), None)
-        s["end"] = f"{s['label']} {_fmt(last, s['unit'])}" if last is not None else ""
+        approx = labels.APPROX_END.get(s["sensor"])
+        if last is not None and approx:  # "Hot water about 70%", like the big reading; the readout stays exact
+            s["end"] = f"{s['label']} about {_fmt(approx * round(last / approx), s['unit'])}"
+        else:
+            s["end"] = f"{s['label']} {_fmt(last, s['unit'])}" if last is not None else ""
     longest = max((len(s["end"]) for s in series), default=0)
     if longest:
         reserve = longest * f["label_font"] * 0.56 + 14
@@ -306,6 +344,12 @@ def render(hub, a, view, chart_id, range_key, width, phone=False):
         s_lab_inside = True
     if s_lab_inside:
         f["x1"] -= r_w
+    if series:
+        # Room for the widest tick label ("−15°C", "15.0 kW"), so the axis never clips it.
+        widest = max(len(_fmt(tv, series[0]["unit"], scales[0][3])) for tv in scales[0][2])
+        f["x0"] = max(f["x0"], round(widest * f["axis_font"] * 0.58 + 14))
+    if geometry:
+        f["x0"], f["x1"] = geometry["x0"], geometry["x1"]
     # Legend layout (narrow charts): entries left to right, wrapping to a new row; the plot moves down per row.
     legend, lx, row = [], 8, 0
     if s_lab_inside:
@@ -360,22 +404,12 @@ def render(hub, a, view, chart_id, range_key, width, phone=False):
                          f'width="{bar_w:.1f}" height="{h:.1f}" rx="2"/>')
             unit = "feeds" if unknown else ("portion" if n == 1 else "portions")
             points.append({"x": round(x, 1), "t": f"{_readout_time(t, range_key, tz) if range_key == '24h' else _day_words(t, tz)} · {n} {unit}"})
-        if not bars:
-            parts.append(f'<text class="gapt" x="{f["x0"] + pw / 2:.1f}" y="{y_top + plot_h / 2:.1f}" '
-                         f'text-anchor="middle" font-size="{f["axis_font"]}">No feeds in this time</text>')
         heading = "Portions per day" if range_key != "24h" else "Portions per feed"
         parts.insert(0, f'<text class="ht" x="{f["x0"]}" y="{y_top - 12}" font-size="{f["axis_font"]}">{heading}</text>')
         aria = f"Feeds, last {title_r}"
     else:
-        if not series:
-            parts.append(f'<text class="gapt" x="{f["x0"] + pw / 2:.1f}" y="{y_top + plot_h / 2:.1f}" '
-                         f'text-anchor="middle" font-size="{f["axis_font"]}">No data in this time</text>')
-        else:
+        if series:
             lo, hi, ticks, tstep = scales[0]
-            # Room for the widest tick label ("−15°C", "15.0 kW"), so the axis never clips it.
-            widest = max(len(_fmt(tv, series[0]["unit"], tstep)) for tv in ticks)
-            f["x0"] = max(f["x0"], round(widest * f["axis_font"] * 0.58 + 14))
-            pw = f["x1"] - f["x0"]
             for tv in ticks:
                 y = y_bot - (tv - lo) / (hi - lo) * plot_h
                 parts.append(f'<line class="gl" x1="{f["x0"]}" x2="{f["x1"]}" y1="{y:.1f}" y2="{y:.1f}"/>')
@@ -464,7 +498,47 @@ def render(hub, a, view, chart_id, range_key, width, phone=False):
            f'viewBox="0 0 {width} {height}" role="img" aria-label="{escape(aria)}" '
            f'data-x0="{f["x0"]}" data-x1="{f["x1"]}">' + "".join(parts) + "</svg>")
     return {"svg": svg, "points": points, "title": spec["title"], "aria": aria,
-            "band_title": _band_title(band) if band else ""}
+            "band_title": _band_title(band) if band else "", "empty": False, "note": "",
+            "x0": f["x0"], "x1": f["x1"]}
+
+
+class _Memo:
+    """The hub's history calls, each made once per page (``render_all`` draws every chart twice)."""
+
+    def __init__(self, hub):
+        self.hub, self.seen = hub, {}
+
+    def _get(self, name, *args):
+        key = (name,) + args
+        if key not in self.seen:
+            self.seen[key] = getattr(self.hub, name)(*args)
+        return self.seen[key]
+
+    def series(self, *args):
+        return self._get("series", *args)
+
+    def segments(self, *args):
+        return self._get("segments", *args)
+
+    def feeds(self, *args):
+        return self._get("feeds", *args)
+
+
+def render_all(hub, a, view, range_key, width, phone=False):
+    """Every chart of ``a`` on one shared plot width and right gutter, so times line up down the stack
+    (ux finding 5): the leftmost left edge any chart needs and the leftmost right edge."""
+    memo = _Memo(hub)
+    ids = [c["id"] for c in CHARTS.get(present._base_type(a), ())]
+    out = [render(memo, a, view, cid, range_key, width, phone) for cid in ids]
+    drawn = [o for o in out if not o["empty"]]
+    if len(drawn) > 1:
+        geo = {"x0": max(o["x0"] for o in drawn), "x1": min(o["x1"] for o in drawn)}
+        if any((o["x0"], o["x1"]) != (geo["x0"], geo["x1"]) for o in drawn):
+            out = [o if o["empty"] else render(memo, a, view, cid, range_key, width, phone, geometry=geo)
+                   for cid, o in zip(ids, out)]
+    for cid, o in zip(ids, out):
+        o["id"] = cid
+    return out
 
 
 def _day_words(ts, tz):

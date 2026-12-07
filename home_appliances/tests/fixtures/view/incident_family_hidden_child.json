@@ -162,6 +162,7 @@
      "opened_at": "-2h",
      "ackable": true,
      "hidden_text": "1 more alert about this is only on the hub.",
+     "hidden_count": 1,
      "hidden_at": "-90m"
     }
    ]

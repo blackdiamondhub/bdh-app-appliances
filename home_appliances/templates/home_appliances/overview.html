@@ -5,9 +5,16 @@
 {% block extra_head %}{% include "home_appliances/_head.html" %}{% endblock %}
 {% block content %}
 {% include "home_appliances/_icons.html" %}
-<main class="ha-app" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}">
+<main class="ha-app" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}"{% if down %} data-down="1"{% endif %}>
   <h1 class="visually-hidden">Appliances</h1>
-  {% if down or unreachable %}
+  {% if down %}
+  <section class="ha-down" role="status">
+    <svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg>
+    <p class="ha-empty-big">Can't reach the hub right now.</p>
+    <p>This page keeps trying by itself.</p>
+    <button type="button" class="ha-btn" data-ha-retry>Try now</button>
+  </section>
+  {% elif unreachable %}
   <div class="ha-note ha-note-warn" role="status"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg><span class="ha-grow">Can't reach the hub right now. Trying again.</span></div>
   {% endif %}
   {% if ov %}

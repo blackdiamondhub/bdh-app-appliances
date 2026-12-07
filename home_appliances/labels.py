@@ -110,7 +110,7 @@ CONTROL_NOTES = {
     "no_link": {"text": "Can't change it right now: the hub has no direct link to the {noun}."},
     "not_ready": {"text": "Waiting for the {noun} to report its settings."},
     "stale": {"text": "Can't change it right now: the {noun} isn't reporting."},
-    "hub_unreachable": {"text": "Can't reach the hub right now. Trying again."},
+    "hub_unreachable": {"text": "Can't change it right now: can't reach the hub."},
 }
 
 #: Per type: glyph, the short noun ("heater") and the vendor app's name for its link.
@@ -143,3 +143,7 @@ def words(value):
     """A string reading in words: "hot_water" -> "Hot water". Never shows an underscore."""
     text = str(value).replace("_", " ").strip()
     return text[:1].upper() + text[1:] if text else "—"
+
+#: Sensors whose end label is rounded like the big reading ("Hot water about 70%"), step in the sensor's unit.
+#: The tap readout stays exact.
+APPROX_END = {"hot_water_pct": 5}
