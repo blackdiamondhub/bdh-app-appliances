@@ -211,6 +211,7 @@ body.ha-body.theme-night .ha-override .ha-primary { background: var(--accent2); 
 .ha-chart .ax2 { fill: var(--line2); }
 .ha-chart .gap { fill: rgba(255, 255, 255, .06); }
 .ha-chart .gapt { fill: var(--dim); }
+.ha-chart .gaptag rect { fill: var(--card); stroke: rgba(255, 255, 255, .22); stroke-width: 1; }
 .ha-chart .bgap { fill: rgba(255, 255, 255, .06); }
 .ha-chart .bt { fill: #0b1422; }
 .ha-chart .bt.dk { fill: #dbe4f0; }

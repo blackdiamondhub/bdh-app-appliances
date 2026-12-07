@@ -339,7 +339,8 @@ def card(a, view, u, tz, role):
     # One action on the card: lights' Turn on/off (ux §2.2), only when the viewer may use it.
     if t == "lights/1" and verdict == "good":
         power = (a.get("controls") or {}).get("power")
-        if power is not None and a.get("control_state", "ok") == "ok":
+        usable = control_state(a, bool(view.get("unreachable"))) == "ok"
+        if power is not None and usable and (role == ADMIN or power.get("guest")):
             on = bool(_val(a, "on"))
             out["action"] = {"control": "power", "value": not on, "text": "Turn off" if on else "Turn on"}
     vendor = a.get("vendor")
@@ -528,6 +529,17 @@ def _limits(c, enabled, role, tz, what):
     return {"budget": c.get("budget", ""), "soft": bool(c.get("soft") and role == ADMIN), "cap": ""}
 
 
+def control_state(a, unreachable=False):
+    """Why controls can't be used now, or "ok". The one predicate for the Controls section and for any
+    action a card offers (ux r2 finding 1: a card's Turn off showed while the hub was unreachable)."""
+    state = a.get("control_state", "ok")
+    if shown_verdict(a) == "unknown" and state == "ok":
+        state = "stale"
+    if unreachable:
+        state = "hub_unreachable"
+    return state
+
+
 def controls(a, view, u, tz, role, unreachable=False):
     """The Controls section (M3 behaviour and words), or None. Admin: disabled with the note when it
     can't be used. Guest: only guest-shared controls, and none at all when they can't be used."""
@@ -538,11 +550,7 @@ def controls(a, view, u, tz, role, unreachable=False):
         return None
     meta = labels.TYPES[t]
     ctls = a.get("controls") or {}
-    state = a.get("control_state", "ok")
-    if shown_verdict(a) == "unknown" and state == "ok":
-        state = "stale"
-    if unreachable:
-        state = "hub_unreachable"
+    state = control_state(a, unreachable)
     enabled = state == "ok"
     if role == GUEST:
         if not enabled:

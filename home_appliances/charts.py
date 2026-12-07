@@ -54,19 +54,45 @@ def _spec(contract, chart_id):
 
 # -- scales --------------------------------------------------------------------------------------------
 
+def nice_step(raw):
+    """The smallest round step at least ``raw`` (UI rule 54: ticks step evenly in round numbers).
+
+    Whole-number steps are 1, 2, 3 or 5 times a power of ten (0, −3, −6; 0, 20, 40; 0, 25, 50 is not
+    offered below 25, so no tick is ever a rounded 2.5). Fractional steps are 0.1, 0.2 or 0.5 times a power
+    of ten, so every label needs exactly the decimals the step has (:func:`step_decimals`)."""
+    mag = 10 ** math.floor(math.log10(raw))
+    if mag >= 1:
+        mults = (1, 2, 3, 5, 10) if mag < 10 else (1, 2, 2.5, 3, 5, 10)
+    else:
+        mults = (1, 2, 5, 10)
+    return next(round(m * mag, 9) for m in mults if m * mag >= raw - 1e-12)
+
+
+def step_decimals(step):
+    """Decimals a tick label needs to show ``step``'s multiples exactly ("0", "0.2", "0.05")."""
+    for d in range(0, 4):
+        if abs(step * 10 ** d - round(step * 10 ** d)) < 1e-6:
+            return d
+    return 3
+
+
+MIN_STEP = 0.01  # no axis steps finer than hundredths: a nearly flat line gets a calm axis, not "23.657"
+
+
 def _nice(lo, hi, n=4):
     if hi - lo < 1e-9:
         lo, hi = lo - 1, hi + 1
-    raw = (hi - lo) / n
-    mag = 10 ** math.floor(math.log10(raw))
-    step = next(s * mag for s in (1, 2, 2.5, 5, 10) if s * mag >= raw)
-    lo2 = math.floor(lo / step) * step
-    hi2 = math.ceil(hi / step) * step
-    ticks, v = [], lo2
-    while v <= hi2 + step * 0.01:
-        ticks.append(round(v, 6))
-        v += step
-    return lo2, hi2, ticks, step
+    if hi - lo < MIN_STEP * n:
+        mid = (lo + hi) / 2
+        lo, hi = mid - MIN_STEP * n / 2, mid + MIN_STEP * n / 2
+    step = nice_step((hi - lo) / n)
+    lo2 = math.floor(lo / step + 1e-9) * step
+    hi2 = math.ceil(hi / step - 1e-9) * step
+    ticks, i = [], 0
+    while lo2 + i * step <= hi2 + step * 0.01:
+        ticks.append(round(lo2 + i * step, 6))
+        i += 1
+    return round(lo2, 6), round(hi2, 6), ticks, step
 
 
 def _convert(sensor, values, u, scale_from=None):
@@ -89,8 +115,8 @@ def _convert(sensor, values, u, scale_from=None):
 def _fmt(v, unit, step=None):
     if v is None:
         return present.DASH
-    if step is not None:  # an axis tick: as many decimals as the step needs ("0 kW", "2.5 kW", "0.5")
-        text = f"{v:.{0 if step >= 1 else (1 if step >= 0.1 else 2)}f}"
+    if step is not None:  # an axis tick: exactly the decimals the step has ("0 kW", "0.5", "25%")
+        text = f"{v:.{step_decimals(step)}f}"
     elif unit in (" kW",):
         text = f"{v:.1f}"
     elif unit == "":
@@ -320,6 +346,7 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
                 "band_title": "", "empty": True, "note": f"No {what} in the last {title_r}", "x0": None, "x1": None}
     scales = _scales(series) if series else []
     f = _frame(width, plot_h, phone)
+    gaps = _gaps(series[0], until.timestamp()) if series else []
     # A second line in another unit gets its own axis on the right (never drawn against the first's).
     right_axis = len(scales) == 2 and scales[1] is not scales[0]
     r_w = 0
@@ -352,6 +379,10 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
         f["x0"], f["x1"] = geometry["x0"], geometry["x1"]
     # Legend layout (narrow charts): entries left to right, wrapping to a new row; the plot moves down per row.
     legend, lx, row = [], 8, 0
+    # "No data" tags sit in a row of their own just above the plot (rule 54); on a narrow chart that row is
+    # between the legend and the top tick, and a legend always keeps LEGEND_CLEAR px above the top tick.
+    tag_h = f["axis_font"] + 8
+    tag_row = (tag_h + 10) if gaps else 0  # the tag clears the top tick label by 2 px or more
     if s_lab_inside:
         for s in series:
             w_entry = 24 + len(s["end"]) * f["label_font"] * 0.56
@@ -359,7 +390,9 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
                 lx, row = 8, row + 1
             legend.append((lx, row))
             lx += w_entry + 18
-        f["top"] += row * (f["label_font"] + 8)
+        f["top"] += row * (f["label_font"] + 8) + max(tag_row, LEGEND_CLEAR)
+    elif gaps:
+        f["top"] = max(f["top"], tag_row + 6)
     y_top, y_bot = f["top"], f["top"] + plot_h
     axis_y = y_bot + (20 if phone else 24)
     band_y = axis_y + 10
@@ -423,24 +456,16 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
                     parts.append(f'<line class="tk" x1="{f["x1"]}" x2="{f["x1"] + 4}" y1="{y:.1f}" y2="{y:.1f}"/>')
                     parts.append(f'<text class="ax2" x="{f["x1"] + 8}" y="{y + 5:.1f}" text-anchor="start" '
                                  f'font-size="{f["axis_font"]}">{escape(_fmt(tv, series[1]["unit"], step2))}</text>')
-            # Gaps: where the first series has no value.
             s0 = series[0]
-            gap_start = None
-            gaps = []
-            for i, (t, v) in enumerate(zip(s0["t"], s0["v"])):
-                if v is None and gap_start is None:
-                    gap_start = s0["t"][i - 1] if i else t
-                elif v is not None and gap_start is not None:
-                    gaps.append((gap_start, t))
-                    gap_start = None
-            if gap_start is not None:
-                gaps.append((gap_start, until.timestamp()))
             for g0, g1 in gaps:
                 x0g, x1g = X(g0), X(g1)
                 parts.append(f'<rect class="gap" x="{x0g:.1f}" y="{y_top}" width="{x1g - x0g:.1f}" height="{plot_h}"/>')
-                if x1g - x0g > 60:
-                    parts.append(f'<text class="gapt" x="{(x0g + x1g) / 2:.1f}" y="{y_top + 22}" text-anchor="middle" '
-                                 f'font-size="{f["axis_font"] - 1}">No data</text>')
+            for tag in gap_tags([(X(g0), X(g1)) for g0, g1 in gaps], f["x0"], f["x1"], f["axis_font"]):
+                ty = y_top - tag_h - 8
+                parts.append(f'<g class="gaptag"><rect x="{tag["x"]:.1f}" y="{ty}" width="{tag["w"]:.1f}" '
+                             f'height="{tag_h}" rx="{tag_h / 2:.0f}"/><text class="gapt" x="{tag["cx"]:.1f}" '
+                             f'y="{ty + tag_h / 2 + f["axis_font"] * 0.36:.1f}" text-anchor="middle" '
+                             f'font-size="{f["axis_font"]}">No data</text></g>')
             label_ys = []
             for i, s in enumerate(series):
                 lo_s, hi_s = scales[i][0], scales[i][1]
@@ -457,7 +482,7 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
                 if last is not None and s_lab_inside:
                     # Too narrow for labels at the line's end: a legend row above the plot, never over the data.
                     gx, grow = legend[i]
-                    ly = y_top - 10 - (legend[-1][1] - grow) * (f["label_font"] + 8)
+                    ly = y_top - 10 - max(tag_row, LEGEND_CLEAR) - (legend[-1][1] - grow) * (f["label_font"] + 8)
                     parts.append(f'<line class="{COLOURS[i]}" x1="{gx:.1f}" x2="{gx + 18:.1f}" y1="{ly - 5}" y2="{ly - 5}"/>')
                     parts.append(f'<text class="lab{i + 1}" x="{gx + 24:.1f}" y="{ly}" text-anchor="start" '
                                  f'font-size="{f["label_font"]}">{escape(s["end"])}</text>')
@@ -477,7 +502,17 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
                 for s in series:
                     v = s["v"][j] if j < len(s["v"]) else None
                     bits.append(f"{s['label']} {_fmt(v, s['unit']) if v is not None else 'no data'}")
+                if all(s["v"][j] is None for s in series if j < len(s["v"])):
+                    bits = ["No data"]
                 points.append({"x": round(X(t), 1), "t": f"{_readout_time(t, range_key, tz)} · " + " · ".join(bits)})
+            # A tap anywhere inside a gap reads "2:10 AM · No data" (rule 54), not the reading at its edge.
+            for g0, g1 in gaps:
+                x0g, x1g = X(g0), X(g1)
+                n = max(1, int((x1g - x0g) / 8))
+                for k in range(1, n):
+                    t = g0 + (g1 - g0) * k / n
+                    points.append({"x": round(X(t), 1), "t": f"{_readout_time(t, range_key, tz)} · No data"})
+            points.sort(key=lambda p: p["x"])
             aria = f"{' and '.join(s['label'] for s in series)}, last {title_r}"
     # The time axis.
     max_ticks = max(3, int(pw / (70 if range_key == "24h" else 80)))
@@ -500,6 +535,36 @@ def render(hub, a, view, chart_id, range_key, width, phone=False, geometry=None)
     return {"svg": svg, "points": points, "title": spec["title"], "aria": aria,
             "band_title": _band_title(band) if band else "", "empty": False, "note": "",
             "x0": f["x0"], "x1": f["x1"]}
+
+
+LEGEND_CLEAR = 8  # px between a legend above the plot and the top tick (ux r2 finding 3)
+
+
+def _gaps(s0, until_ts):
+    """``[(t0, t1)]`` where the first series has no value: from its last reading to its next one."""
+    gaps, start = [], None
+    for i, (t, v) in enumerate(zip(s0["t"], s0["v"])):
+        if v is None and start is None:
+            start = s0["t"][i - 1] if i else t
+        elif v is not None and start is not None:
+            gaps.append((start, t))
+            start = None
+    if start is not None:
+        gaps.append((start, until_ts))
+    return gaps
+
+
+def gap_tags(spans, x0, x1, font):
+    """One "No data" tag per gap (rule 54): centred on the gap, as wide as its word even when the gap is
+    narrower, pushed back inside ``[x0, x1]``. ``spans`` are ``(left, right)`` in px; the answer is
+    ``[{"x", "w", "cx"}]`` (left edge, width, text centre)."""
+    w = round(len("No data") * font * 0.58 + 16, 1)
+    out = []
+    for left, right in spans:
+        centre = (left + right) / 2
+        x = min(max(centre - w / 2, x0), x1 - w)
+        out.append({"x": x, "w": w, "cx": x + w / 2})
+    return out
 
 
 class _Memo:

@@ -5,6 +5,7 @@ under ``tests_settings`` and inside the hub (app-ci), whatever URL prefix the hu
 """
 import html
 import json
+import math
 import pathlib
 import re
 from datetime import datetime, timedelta
@@ -318,6 +319,25 @@ class Pages(SimpleTestCase):
                 continue
             self.assertIn("disabled", tag, tag)
         self.assertNotIn("Send anyway", visible_text(ctl))
+
+    def test_no_card_action_while_controls_cannot_be_used(self):
+        """ux r2 finding 1: the Deck lights card offered "Turn off" while the hub was unreachable. A card's
+        action uses the Controls section's own predicate, so no state can show one and disable the other."""
+        live = self.page(views.index, "sp_like", ADMIN)
+        self.assertIn("Turn off", visible_text(live), "the fixture's lights are on and usable")
+        for role in (ADMIN, GUEST):
+            with self.subTest(role=role):
+                body = self.page(views.index, "hub_unreachable", role)
+                self.assertNotIn("Turn off", visible_text(body))
+                self.assertNotIn("Turn on", visible_text(body))
+                self.assertNotIn('data-control="power"', body)
+        view = hubdata.FixtureHub("sp_like", now=NOW).view(ADMIN)
+        for a in view["appliances"]:
+            for unreachable in (False, True):
+                v = dict(view, unreachable=unreachable)
+                c = present.card(a, v, hub_units.units(view.get("units")), present.tzinfo(view), ADMIN)
+                if c["action"]:
+                    self.assertEqual(present.control_state(a, unreachable), "ok", (a["key"], unreachable))
 
     def test_hub_down_with_nothing_cached_is_one_centred_state(self):
         for view, args in ((views.index, ()), (views.detail, ("arctic-hp1",))):
@@ -649,6 +669,124 @@ class Charts(SimpleTestCase):
         svg = charts.render(Hub(), b, v, "tank", "24h", 820)["svg"]
         self.assertIn('class="bt gp"', svg)
         self.assertIn(">No data<", svg.split('class="bgap"')[1])
+
+    def test_tick_steps_are_round_and_even(self):
+        """ux r2 finding 3: a 2.5 step drew "0, 2, 5, 8". Every step is 1, 2, 3 or 5 x 10^n (25 only from
+        25 up), and every label is an exact multiple of it at the decimals the step needs."""
+        import random
+
+        rng = random.Random(54)
+        for _ in range(4000):
+            lo = rng.uniform(-60, 60) * 10 ** rng.randint(-2, 3)
+            hi = lo + rng.uniform(0.01, 80) * 10 ** rng.randint(-2, 3)
+            with self.subTest(lo=lo, hi=hi):
+                lo2, hi2, ticks, step = charts._nice(lo, hi, 4)
+                mant = step / 10 ** math.floor(math.log10(step))
+                allowed = {1, 2, 2.5, 3, 5} if step >= 25 else ({1, 2, 3, 5} if step >= 1 else {1, 2, 5})
+                self.assertIn(round(mant, 6), allowed, step)
+                self.assertLessEqual(lo2, lo + 1e-9)
+                self.assertGreaterEqual(hi2, hi - 1e-9)
+                labels_ = [charts._fmt(t, "", step) for t in ticks]
+                vals = [float(x.replace("−", "-")) for x in labels_]
+                diffs = {round(b - a, 6) for a, b in zip(vals, vals[1:])}
+                self.assertEqual(diffs, {round(step, 6)}, labels_)
+
+    def test_every_chart_ticks_evenly_at_every_range(self):
+        """Every curated chart of every fixture, at 24 h, 7 d and 30 d, wall and phone: even, round ticks."""
+        for fixture in ("sp_like", "maintenance_due"):
+            hub = hubdata.FixtureHub(fixture, now=NOW)
+            view = hub.view(ADMIN)
+            for a in view["appliances"]:
+                for rng in ("24h", "7d", "30d"):
+                    for width, phone in ((1600, False), (390, True)):
+                        for o in charts.render_all(hub, a, view, rng, width, phone):
+                            if o["empty"]:
+                                continue
+                            for cls in ("ax", "ax2"):
+                                with self.subTest(fixture=fixture, key=a["key"], chart=o["id"], range=rng,
+                                                  phone=phone, axis=cls):
+                                    found = re.findall(rf'<text class="{cls}" x="[\d.]+" y="([\d.]+)" text-anchor="(?:end|start)"[^>]*>([^<]+)<', o["svg"])
+                                    nums = [float(re.sub(r"[^\d.\-]", "", t.replace("−", "-"))) for _y, t in found]
+                                    if len(nums) < 2:
+                                        continue
+                                    nums.sort()
+                                    diffs = {round(b - a2, 6) for a2, b in zip(nums, nums[1:])}
+                                    self.assertEqual(len(diffs), 1, [t for _y, t in found])
+
+    def test_gap_tags_sit_above_the_plot_centred_and_inside(self):
+        """Rule 54: one "No data" tag per gap, just above the plot, centred on the gap even when the gap is
+        narrower than the word, pushed back inside the plot edges, at axis text size. Never a tooltip."""
+        x0, x1, font = 60.0, 800.0, 16
+        tags = charts.gap_tags([(100, 104), (400, 600), (55, 58), (796, 800)], x0, x1, font)
+        self.assertEqual(len(tags), 4)
+        for t in tags:
+            self.assertGreaterEqual(t["x"], x0)
+            self.assertLessEqual(t["x"] + t["w"], x1)
+            self.assertGreater(t["w"], 4, "wider than a narrow gap")
+        self.assertAlmostEqual(tags[0]["cx"], 102)
+        self.assertAlmostEqual(tags[1]["cx"], 500)
+        self.assertEqual(tags[2]["x"], x0)
+        self.assertEqual(tags[3]["x"] + tags[3]["w"], x1)
+
+        class Hub:
+            def __init__(self, holes):
+                self.holes = holes
+
+            def series(self, key, sensor, since, until, step):
+                out = []
+                for i in range(int((until - since).total_seconds() // step) + 1):
+                    t = since.timestamp() + i * step
+                    hole = any(h0 <= i < h1 for h0, h1 in self.holes)
+                    out.append([t, None if hole else 3.0 + i % 4])
+                return out
+
+            def segments(self, *a):
+                return []
+
+            def feeds(self, *a):
+                return []
+        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
+        for width, phone in ((1600, False), (820, False), (390, True)):
+            with self.subTest(width=width, phone=phone):
+                out = charts.render(Hub([(20, 22), (100, 130)]), a, view, "outdoor", "24h", width, phone)
+                svg = out["svg"]
+                self.assertNotIn("<title", svg)
+                tags = re.findall(r'<g class="gaptag"><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"'
+                                  r'[^>]*/><text class="gapt" x="([\d.]+)"[^>]*font-size="(\d+)">No data<', svg)
+                self.assertEqual(len(tags), 2, "one tag per gap")
+                gx0 = float(re.search(r'data-x0="([\d.]+)"', svg).group(1))
+                gx1 = float(re.search(r'data-x1="([\d.]+)"', svg).group(1))
+                grid = [float(y) for y in re.findall(r'<line class="gl" [^>]*y1="([\d.]+)"', svg)]
+                top_tick = [float(y) for y in re.findall(r'<text class="ax" x="[\d.]+" y="([\d.]+)" text-anchor="end"', svg)]
+                y_top = min(grid)
+                axis_font = 14 if phone else 16
+                for x, y, w, h, _cx, size in tags:
+                    self.assertEqual(int(size), axis_font)
+                    self.assertGreaterEqual(float(x), gx0)
+                    self.assertLessEqual(float(x) + float(w), gx1 + 0.1)
+                    self.assertLessEqual(float(y) + float(h), y_top, "above the plot")
+                    self.assertGreaterEqual(float(y), 0)
+                    self.assertLess(float(y) + float(h), min(top_tick) - axis_font * 0.72 + 0.1,
+                                    "clear of the top tick label")
+                for m in re.finditer(r'<text class="lab\d" x="[\d.]+" y="([\d.]+)"', svg):
+                    ly = float(m.group(1))
+                    if ly < y_top:  # a legend above the plot (phone): above the tag row, and 8 px off the top tick
+                        self.assertLess(ly, min(float(t[1]) for t in tags), "the tag row is between legend and plot")
+                        self.assertGreaterEqual(min(top_tick) - axis_font * 0.72 - (ly + 15 * 0.25), 8)
+                # A tap anywhere in the gap reads "<time> · No data".
+                x_hole = (float(tags[1][4]))
+                best = min(out["points"], key=lambda p: abs(p["x"] - x_hole))
+                self.assertRegex(best["t"], r"^\d{1,2}:\d\d [AP]M · No data$")
+
+    def test_phone_legend_keeps_clear_of_the_top_tick_without_gaps(self):
+        a = {"key": "k", "type": "heat_pump/1", "values": {}, "history": {}}
+        view = {"now": NOW, "tz": "America/Vancouver", "units": "metric", "appliances": [a]}
+        svg = charts.render(self.hub(lambda s, u, st: [[s.timestamp() + i * st, -4 + i % 7] for i in range(300)]),
+                            a, view, "outdoor", "24h", 390, True)["svg"]
+        ly = max(float(y) for y in re.findall(r'<text class="lab\d" x="[\d.]+" y="([\d.]+)"', svg))
+        tick = min(float(y) for y in re.findall(r'<text class="ax" x="[\d.]+" y="([\d.]+)" text-anchor="end"', svg))
+        self.assertGreaterEqual((tick - 14 * 0.72) - (ly + 15 * 0.25), 8)
 
     def test_approximate_readings_stay_approximate_at_the_line_end(self):
         hub = hubdata.FixtureHub("sp_like", now=NOW)
