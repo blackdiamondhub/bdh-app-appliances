@@ -10,7 +10,7 @@
   <a class="ha-back" href="{% url 'home_appliances_detail' a.key %}">‹ {{ card.name }}</a>
   <section class="ha-panel">
     <h3>All changes</h3>
-    {% if rows %}{% include "home_appliances/_changes.html" %}{% else %}<p class="ha-muted">No changes from the hub yet.</p>{% endif %}
+    {% if rows %}{% include "home_appliances/_changes.html" %}{% else %}<p class="ha-muted" data-ha-nochanges>{{ no_changes }}</p>{% endif %}
     {% if more %}<a class="ha-btn" href="?pages={{ next_pages }}">Show more</a>{% endif %}
   </section>
 </main>

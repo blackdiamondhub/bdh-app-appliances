@@ -83,7 +83,7 @@
       <section class="ha-panel" data-tab="changes" aria-label="Recent changes">
         <h3>Recent changes</h3>
         {% if d.changes %}{% include "home_appliances/_changes.html" with rows=d.changes %}
-        {% else %}<p class="ha-muted">No changes from the hub yet.</p>{% endif %}
+        {% else %}<p class="ha-muted" data-ha-nochanges>{{ no_changes }}</p>{% endif %}
         {% if d.changes %}<a class="ha-link" href="{% url 'home_appliances_changes' c.key %}">All changes ›</a>{% endif %}
       </section>
       {% endif %}

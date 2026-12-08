@@ -28,6 +28,11 @@ NOT_YET = ("Changes from this app need a hub update that isn't installed yet. "
 NO_HISTORY = {GUEST: "History isn't available here.", ADMIN: "This app can't read history."}
 NO_HISTORY_LINK = "Allow it in Settings → Apps → Appliances ›"
 APP_ID = "home_appliances"
+#: The empty Recent changes line. "No changes" is a claim about the hub, so it shows only when a reachable hub
+#: answered with no rows; a cached (unreachable) view says it couldn't ask. app.js swaps the same two texts live
+#: (NO_CHANGES / CANT); a test pins them together.
+NO_CHANGES = "No changes from the hub yet."
+CANT_LOAD = "Couldn't load just now."
 
 
 def no_history(role):
@@ -43,8 +48,9 @@ def _role(request):
 def _base(request, view, role):
     tz = present.tzinfo(view) if view else None
     night = bool(view) and present.is_night(view["now"], tz)
+    unreachable = bool(view and view.get("unreachable"))
     return {"role": role, "is_admin": role == ADMIN, "night": night, "rev": (view or {}).get("rev", ""),
-            "unreachable": bool(view and view.get("unreachable"))}
+            "unreachable": unreachable, "no_changes": CANT_LOAD if unreachable else NO_CHANGES}
 
 
 def _view(request, role):

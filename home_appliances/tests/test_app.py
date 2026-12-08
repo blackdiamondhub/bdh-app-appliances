@@ -452,7 +452,6 @@ class Pages(SimpleTestCase):
         apply_ = js[js.index("function guardApply(j)"):js.index("window.haGuard")]
         self.assertIn("acc[k].read === true) ok(KINDS.read, k)", apply_)
         self.assertIn("acc[k].history === true) ok(KINDS.history, k)", apply_)
-        self.assertIn('j.role === "admin" && j.rev !== null', apply_, "admin is vouched for only by a reachable hub")
         self.assertEqual(apply_.count("stamp("), 1, "nothing but ok() (an explicit yes) stamps a registration")
         # Round 4: the deadline runs on its own clock, and a poll can't hang past the next one.
         poll = js[js.index("function poll()"):js.index("function schedule()")]
@@ -503,6 +502,51 @@ class Pages(SimpleTestCase):
         self.assertIs(acc["arctic-hp1"]["read"], True, "reads come from the cached view")
         self.assertIsNone(acc["arctic-hp1"]["history"])
         self.assertIsNone(acc["rheem-wh"]["history"])
+
+    def test_an_unreachable_reply_renews_no_registration_kind(self):
+        """Round 5: a cached answer keeps its rev (and its old flags) on purpose, so "rev is set" isn't "the hub
+        answered". The one renewal path (ok()) refuses any reply that isn't fresh, for every kind there is."""
+        js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
+        fresh = re.search(r"function fresh\(j\) \{ return ([^;]+); \}", js)
+        self.assertIsNotNone(fresh, "no fresh() predicate")
+        for part in ("j.rev !== null", "j.rev !== undefined", "!j.unreachable"):
+            self.assertIn(part, fresh.group(1))
+        apply_ = js[js.index("function guardApply(j)"):js.index("window.haGuard")]
+        self.assertIn("live = fresh(j)", apply_)
+        self.assertRegex(apply_, r"function ok\(K, k\) \{ if \(!live\) return; stamp\(")
+        # Every stamp is the definition, the page-load stamp, or inside ok(): nothing renews around the check.
+        stamps = [m.start() for m in re.finditer(r"\bstamp\(", js)]
+        ok_at = js.index("function ok(K, k)")
+        load = js.index("registered(K.attr).forEach(function (k) { stamp(K.p, k, t); })")
+        allowed = {js.index("function stamp(") + len("function "), load + js[load:].index("stamp("),
+                   ok_at + js[ok_at:].index("stamp(")}
+        self.assertEqual(set(stamps), allowed, "a stamp outside ok() could renew a kind on a cached reply")
+        kinds = re.findall(r"^    (\w+): \{ attr: ", js[js.index("var KINDS = {"):js.index("function eachKind(")], re.M)
+        self.assertEqual(sorted(kinds), ["admin", "history", "read"])
+        for kind in kinds:
+            self.assertIn(f"ok(KINDS.{kind}, k)", apply_, f"{kind} isn't renewed through ok()")
+        # The server does mark a cached answer, and keeps a rev (which is why the rev alone can't vouch).
+        request = self.factory.get("/", {"keys": "arctic-hp1"})
+        request.user = ADMIN_USER
+        request.bdh_fixture, request.bdh_now, request.bdh_deny_history, request.bdh_interim = (
+            "hub_unreachable", NOW, frozenset(), False)
+        body = json.loads(views.rev(request).content)
+        self.assertIs(body["unreachable"], True)
+        self.assertIsNotNone(body["rev"])
+
+    def test_no_changes_is_said_only_when_a_reachable_hub_had_none(self):
+        """ux r7: "No changes from the hub yet." on a page the hub couldn't be asked for was a false claim."""
+        js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
+        self.assertEqual(re.search(r'var NO_CHANGES = "([^"]+)"', js).group(1), views.NO_CHANGES)
+        self.assertEqual(re.search(r'var CANT = "([^"]+)"', js).group(1), views.CANT_LOAD)
+        down = [self.page(views.detail, "hub_unreachable", ADMIN, "arctic-hp1"),
+                self.page(views.detail, "hub_unreachable", ADMIN, "arctic-hp1", tab="changes"),
+                self.page(views.changes, "hub_unreachable", ADMIN, "arctic-hp1")]
+        for body in down:
+            self.assertNotIn(views.NO_CHANGES, body)
+            self.assertIn(f"<p class=\"ha-muted\" data-ha-nochanges>{views.CANT_LOAD}</p>", body.replace("&#x27;", "'"))
+        up = self.page(views.detail, "sp_like", ADMIN, "arctic-hp1")
+        self.assertIn(f"data-ha-nochanges>{views.NO_CHANGES}</p>", up)
 
     def test_page_js_drops_data_on_denial_and_never_defers_it(self):
         """The browser behaviour is proven by tools/shots/browser_checks.py on builder; this pins the contract
@@ -602,7 +646,7 @@ class Pages(SimpleTestCase):
         rule = re.search(r"\.ha-noaccess-line \{([^}]*)\}", css).group(1)
         self.assertNotRegex(rule, r"font-size|color", "same size and colour as the empty line (.ha-muted)")
         empty = (pathlib.Path(views.__file__).parent / "templates/home_appliances/detail.html").read_text()
-        self.assertIn('<p class="ha-muted">No changes from the hub yet.</p>', empty, "the line it must match")
+        self.assertIn('<p class="ha-muted" data-ha-nochanges>{{ no_changes }}</p>', empty, "the line it must match")
 
     def test_every_stepper_tap_changes_what_is_shown(self):
         """The stepper's stops read differently from each other, in order, over the whole grid, in °C and °F,

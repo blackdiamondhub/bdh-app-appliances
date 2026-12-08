@@ -371,6 +371,7 @@
       .sort(function (x, y) { return x[0] - y[0] || x[1] - y[1]; }).map(function (x) { return x[2]; });
   }
   var CANT = "Couldn't load just now.";
+  var NO_CHANGES = "No changes from the hub yet.";
   var SPARK_CANT = "24 h trend · Couldn't load just now";
   /* The hub-down note: the same words as the server's (tests pin it). It stays up beside data the deadline
      cleared, so the page says why, and it appears live when the hub goes away after the page was drawn. */
@@ -386,6 +387,8 @@
       var at = $(".ha-dhead", main) || $("h1", main);
       if (at) at.insertAdjacentHTML("afterend", hubDownNote()); else main.insertAdjacentHTML("afterbegin", hubDownNote());
     } else if (!on && n && n.hasAttribute("data-live")) n.parentNode.removeChild(n);
+    /* "No changes from the hub yet." is a claim about the hub; while it can't be asked, say that instead. */
+    $$("[data-ha-nochanges]", main).forEach(function (el) { el.textContent = on ? CANT : NO_CHANGES; });
   }
   function checkingLine() {
     return '<p class="ha-empty-line ha-checking-line" role="status">' + CANT +
@@ -480,10 +483,15 @@
     });
   }
   /* What the guard does with an answer. Denials first, before anything can defer them; then the stamps. */
+  /* Did a reachable hub answer? (rev null: the app has no view; unreachable: it is serving a cached one.) */
+  function fresh(j) { return !!j && j.rev !== null && j.rev !== undefined && !j.unreachable; }
   function guardApply(j) {
     if (main.hasAttribute("data-guard-admin") && j.role && j.role !== "admin") { denyAll(true); return; }
-    var acc = j.access || {}, now = Date.now(), back = false;
-    function ok(K, k) { stamp(K.p, k, now); if (stale[K.p + k]) back = true; }
+    var acc = j.access || {}, now = Date.now(), back = false, live = fresh(j);
+    /* The one place a registration is renewed, for every kind: only an explicit yes from a reachable hub.
+       A cached (unreachable) answer still carries a rev and the old access flags; it renews nothing, so the
+       deadline clears what it can't vouch for. Its denials still apply. */
+    function ok(K, k) { if (!live) return; stamp(K.p, k, now); if (stale[K.p + k]) back = true; }
     Object.keys(acc).forEach(function (k) {
       if (denied) return;
       if (acc[k].read === false) { dropRead(k); return; }
@@ -491,7 +499,7 @@
       if (acc[k].read === true) ok(KINDS.read, k);
       if (acc[k].history === true) ok(KINDS.history, k);
     });
-    if (!denied && j.role === "admin" && j.rev !== null && j.rev !== undefined) {
+    if (!denied && j.role === "admin") {
       registered(KINDS.admin.attr).forEach(function (k) { ok(KINDS.admin, k); });
     }
     if (back && !denied) window.location.reload();  /* verified again: redraw it from the server */

@@ -300,31 +300,68 @@ def sustained_503(browser):
     return c.close()
 
 
+def unreachable_never_renews(browser):
+    """Round 5: the app serves a cached view while the hub is away, and that answer keeps a non-null rev. It
+    must renew nothing, so the admin-only hub incident and the appliance data still go by the deadline."""
+    c = Check(browser, "cached unreachable answers renew nothing: incident and data clear by the deadline", WALL,
+              "?fx=hub_incident&as=admin")
+    _expect_cleared(c, "unreachable")
+
+    def cached(route):
+        try:
+            resp = route.fetch()
+            body = resp.json()
+        except Exception:  # the check is closing
+            return
+        body["unreachable"] = True  # a cached view: same rev, same (old) access flags
+        try:
+            route.fulfill(response=resp, json=body)
+        except Exception:
+            pass
+    c.page.route(re.compile(r"/api/rev(\?|$)"), cached)
+    _shorten(c)
+    c.page.wait_for_timeout(SHORT + POLL_MS + 1000)
+    d = c.page.evaluate(LEFT_ON_OVERVIEW)
+    c.expect(d["hubinc"] == 0 and d["summary"] == 0, f"after: admin content left: {d}")
+    c.expect(d["sparks"] == 0 and d["cards"] == 0, f"after: appliance data left: {d}")
+    c.expect(d["hubdown"], "after: the hub-down note isn't up beside the cleared data")
+    c.expect("Couldn't load just now." in d["text"], f"after: no checking state: {d['text'][:160]!r}")
+    return c.close()
+
+
+NO_CHANGES = "No changes from the hub yet."
+
+
 def hub_down_past_deadline(browser):
-    """The app keeps a cached view while the hub is away: reads stand, history can't be vouched for, so the
-    charts go and the hub-down note stays up beside what's left (lead ruling, ux §3.14)."""
+    """The app keeps a cached view while the hub is away. Before the deadline the page shows what it has, and
+    the changes card says it couldn't ask (ux r7); past it nothing cached is vouched for, so the data goes and
+    the hub-down note stays up (lead ruling, ux §3.14)."""
     out = []
     for name, query, vp in (("overview-1920", "?fx=hub_unreachable&as=admin", WALL),
                             ("detail-1920", "a/arctic-hp1/?fx=hub_unreachable&as=admin", WALL),
-                            ("detail-390", "a/arctic-hp1/?fx=hub_unreachable&as=admin&tab=history", PHONE)):
+                            ("detail-390", "a/arctic-hp1/?fx=hub_unreachable&as=admin&tab=history", PHONE),
+                            ("changes-390", "a/arctic-hp1/?fx=hub_unreachable&as=admin&tab=changes", PHONE)):
         c = Check(browser, f"hub down past the deadline ({name})", vp, query)
+        if name.startswith(("detail-1920", "changes")):
+            text = c.page.locator("main").inner_text()
+            c.expect(NO_CHANGES not in text, "before the deadline: claims no changes while the hub can't be asked")
+            c.expect(c.page.locator("[data-ha-nochanges]").first.inner_text() == "Couldn't load just now.",
+                     "before the deadline: the changes line doesn't say it couldn't load")
+            c.page.locator("[data-ha-nochanges]").first.scroll_into_view_if_needed()  # the app scrolls inside main
+            c.page.screenshot(path=f"/out/hubdown-cached-{name}.png", full_page=False)
         _shorten(c)
         c.page.wait_for_timeout(SHORT + POLL_MS)
         d = c.data()
         c.expect(d["svgs"] == 0 and d["points"] == 0, f"history still drawn: {d}")
         c.expect(c.page.locator(".ha-hubdown").count() == 1, "no hub-down note")
-        if name.startswith("overview"):
-            msgs = c.page.locator(".ha-spark-msg").all_inner_texts()
-            c.expect(msgs and all(m == "24 h trend · Couldn't load just now" for m in msgs), f"sparkline text: {msgs}")
-            hs = c.page.evaluate("() => Array.from(document.querySelectorAll('.ha-card')).map(c => c.getBoundingClientRect().height)")
-            rows = {}
-            for el in c.page.evaluate("() => Array.from(document.querySelectorAll('.ha-card')).map(c => [Math.round(c.getBoundingClientRect().top), c.getBoundingClientRect().height])"):
-                rows.setdefault(el[0], set()).add(round(el[1]))
-            c.expect(all(len(v) == 1 for v in rows.values()), f"card heights differ within a row: {rows} ({hs})")
+        text = c.page.locator("main").inner_text()
+        c.expect(NO_CHANGES not in text, "past the deadline: claims no changes")
+        c.expect("Couldn't load just now." in text, f"past the deadline: no checking state: {text[:160]!r}")
+        left = c.page.evaluate(LEFT_ON_OVERVIEW)
+        c.expect(left["cards"] == 0 and left["sparks"] == 0 and left["hubinc"] == 0, f"cached data left: {left}")
         c.page.screenshot(path=f"/out/hubdown-past30-{name}.png", full_page=False)
         out.append(c.close())
     return out
-
 
 def main():
     results = []
@@ -337,7 +374,7 @@ def main():
         results += admin_pages_sign_out(browser)
         results += budget(browser)
         results += [round_robin_revoke(browser), null_is_never_a_pass(browser)]
-        results += [stalled_poll(browser), sustained_503(browser)]
+        results += [stalled_poll(browser), sustained_503(browser), unreachable_never_renews(browser)]
         results += hub_down_past_deadline(browser)
         browser.close()
     for r in results:
