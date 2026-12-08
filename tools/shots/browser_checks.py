@@ -359,6 +359,15 @@ def hub_down_past_deadline(browser):
         c.expect("Couldn't load just now." in text, f"past the deadline: no checking state: {text[:160]!r}")
         left = c.page.evaluate(LEFT_ON_OVERVIEW)
         c.expect(left["cards"] == 0 and left["sparks"] == 0 and left["hubinc"] == 0, f"cached data left: {left}")
+        back = c.page.evaluate("""() => { const b = document.querySelector("main a.ha-back"), n = document.querySelector(".ha-hubdown");
+            if (!b) return null; const r = b.getBoundingClientRect();
+            return {text: b.innerText.trim(), h: r.height, above: !!n && r.bottom <= n.getBoundingClientRect().top + 1,
+                    href: b.getAttribute("href")}; }""")
+        if name.startswith("overview"):
+            c.expect(back is None, f"the cleared overview has a back link: {back}")
+        else:
+            c.expect(back and back["text"] == "‹ All appliances" and back["h"] >= 48 and back["above"]
+                     and back["href"].rstrip("/").endswith("home_appliances"), f"no way back on the cleared detail: {back}")
         c.page.screenshot(path=f"/out/hubdown-past30-{name}.png", full_page=False)
         out.append(c.close())
     return out

@@ -534,6 +534,20 @@ class Pages(SimpleTestCase):
         self.assertIs(body["unreachable"], True)
         self.assertIsNotNone(body["rev"])
 
+    def test_a_cleared_detail_page_keeps_its_way_back(self):
+        """ux r8: past the deadline the wall had no way back from a cleared detail page. clearMain keeps the
+        detail page's "‹ All appliances" (above the hub-down note); the overview has none to keep."""
+        js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
+        clear = js[js.index("function clearMain("):js.index("function clearDerived(")]
+        self.assertIn('main.classList.contains("ha-detail") && $(".ha-back", main)', clear)
+        self.assertIn("main.innerHTML = back + down + ", clear)
+        detail = self.page(views.detail, "hub_unreachable", ADMIN, "arctic-hp1")
+        self.assertRegex(detail, r'<main class="ha-app ha-detail"')
+        self.assertRegex(detail, r'<a class="ha-back" href="[^"]*">‹ All appliances</a>')
+        overview = self.page(views.index, "hub_unreachable", ADMIN)
+        self.assertNotIn("ha-back", overview)
+        self.assertNotIn("ha-detail", re.search(r"<main [^>]*>", overview).group(0))
+
     def test_no_changes_is_said_only_when_a_reachable_hub_had_none(self):
         """ux r7: "No changes from the hub yet." on a page the hub couldn't be asked for was a false claim."""
         js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
