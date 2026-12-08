@@ -372,6 +372,7 @@
   }
   var CANT = "Couldn't load just now.";
   var NO_CHANGES = "No changes from the hub yet.";
+  var BACK_HOME = "‹ All appliances";
   var SPARK_CANT = "24 h trend · Couldn't load just now";
   /* The hub-down note: the same words as the server's (tests pin it). It stays up beside data the deadline
      cleared, so the page says why, and it appears live when the hub goes away after the page was drawn. */
@@ -398,8 +399,10 @@
   function clearMain() {
     chartUrl = null; clearTimeout(chartTimer); staged = false; sheetOpen = false;
     var down = $(".ha-hubdown", main) ? hubDownNote() : "";
-    /* Every page but the overview keeps its own way back (the wall has no browser back); the overview has none. */
-    var back = $(".ha-back", main) ? $(".ha-back", main).outerHTML : "";
+    /* Every page but the overview keeps a way back (the wall has no browser back); the overview has none. It's
+       always the generic one to the overview: a page's own link names the appliance, which can't be vouched for now. */
+    var back = $(".ha-back", main) ?
+      '<a class="ha-back" href="' + escapeText(main.getAttribute("data-index-url") || "./") + '">' + BACK_HOME + "</a>" : "";
     main.innerHTML = back + down + '<section class="ha-down" role="status"><p class="ha-empty-big">' + CANT + "</p>" +
       '<p class="ha-muted">This page keeps trying by itself.</p>' +
       '<button type="button" class="ha-btn" data-ha-retry>Try now</button></section>';

@@ -365,14 +365,16 @@ def hub_down_past_deadline(browser):
             if (!b) return null; const r = b.getBoundingClientRect();
             return {text: b.innerText.trim(), h: r.height, above: !!n && r.bottom <= n.getBoundingClientRect().top + 1,
                     href: b.getAttribute("href")}; }""")
-        want = {"overview": None, "detail": ("‹ All appliances", "/home_appliances"),
-                "changes": ("‹ All appliances", "/home_appliances"),  # the detail page's own Changes tab
-                "allchanges": ("‹ Heat pump 1", "/a/arctic-hp1"), "details": ("‹ Heat pump 1", "/a/arctic-hp1")}[name.split("-")[0]]
+        want = None if name.startswith("overview") else ("‹ All appliances", "/home_appliances")
         if want is None:
             c.expect(back is None, f"the cleared overview has a back link: {back}")
         else:
             c.expect(back and back["text"] == want[0] and back["h"] >= 48 and back["above"]
                      and back["href"].rstrip("/").endswith(want[1]), f"no way back on the cleared {name}: {back}")
+            # reviewer r7: the kept link must name no appliance (its read access expired).
+            c.expect(not any(leak in back["text"] + back["href"] for leak in ("arctic-hp1", "Heat pump 1")),
+                     f"the cleared {name}'s back link names the appliance: {back}")
+        c.expect("Heat pump 1" not in text, f"the cleared {name} still names the appliance")
         c.page.screenshot(path=f"/out/hubdown-past30-{name}.png", full_page=False)
         out.append(c.close())
     return out

@@ -18,6 +18,7 @@ from bdh_sdk import units as hub_units
 from bdh_sdk.plugins import valid_permission
 from bdh_sdk.testing import assert_plugin_importable
 from django.http import Http404
+from django.urls import reverse
 from django.test import RequestFactory, SimpleTestCase, override_settings
 
 from home_appliances import charts, homepage, hubdata, labels, present, views
@@ -535,26 +536,36 @@ class Pages(SimpleTestCase):
         self.assertIsNotNone(body["rev"])
 
     def test_every_cleared_page_but_the_overview_keeps_its_way_back(self):
-        """ux r8 + lead: past the deadline the wall had no way back from a cleared page. clearMain keeps the page's
-        own back link (above the hub-down note); the overview has none. Every page kind is listed here, so a new
-        page without a back link fails."""
+        """ux r8 + lead: past the deadline the wall had no way back from a cleared page; reviewer r7: keeping the page's
+        own link ("‹ Heat pump 1", /a/<key>) leaked the name and key once read access could no longer be vouched for.
+        clearMain draws the generic "‹ All appliances" to the overview on every page that has a back link; the
+        overview has none. Every page kind is listed here, so a new page without a back link fails."""
         js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
         clear = js[js.index("function clearMain("):js.index("function clearDerived(")]
-        self.assertIn('var back = $(".ha-back", main) ? $(".ha-back", main).outerHTML : ""', clear)
+        self.assertNotIn("outerHTML", clear, "clearMain must not copy page markup (it can carry the name or key)")
+        self.assertIn('main.getAttribute("data-index-url")', clear)
+        self.assertIn("BACK_HOME", clear)
         self.assertIn("main.innerHTML = back + down + ", clear)
-        pages = {"index": (views.index, (), None),
-                 "detail": (views.detail, ("arctic-hp1",), "‹ All appliances"),
-                 "changes": (views.changes, ("arctic-hp1",), "‹ Heat pump 1"),
-                 "details": (views.details, ("arctic-hp1",), "‹ Heat pump 1")}
+        back_home = re.search(r'var BACK_HOME = "([^"]+)"', js).group(1)
+        self.assertEqual(back_home, "‹ All appliances")
+        index_url = reverse("home_appliances_index")
+        pages = {"index": (views.index, ()), "detail": (views.detail, ("arctic-hp1",)),
+                 "changes": (views.changes, ("arctic-hp1",)), "details": (views.details, ("arctic-hp1",))}
         html_views = {p.name for p in __import__("home_appliances.urls", fromlist=["urlpatterns"]).urlpatterns
                       if p.callback.__name__ in ("index", "detail", "changes", "details", "chart", "rev", "action")}
         self.assertEqual({n.replace("home_appliances_", "") for n in html_views} - {"chart", "rev", "action"}, set(pages),
                          "a page kind isn't covered here")
-        for name, (view, args, back) in pages.items():
+        for name, (view, args) in pages.items():
             with self.subTest(page=name):
                 body = self.page(view, "hub_unreachable", ADMIN, *args)
-                links = re.findall(r'<a class="ha-back" href="[^"]*">([^<]*)</a>', body)
-                self.assertEqual(links, [back] if back else [])
+                links = re.findall(r'<a class="ha-back" href="[^"]*">[^<]*</a>', body)
+                self.assertEqual(len(links), 0 if name == "index" else 1)
+                # What clearMain will draw: the generic link from data-index-url, which names no appliance.
+                main = re.search(r"<main [^>]*>", body).group(0)
+                url = re.search(r'data-index-url="([^"]*)"', main).group(1)
+                self.assertEqual(url, index_url)
+                for leak in ("arctic-hp1", "Heat pump 1"):
+                    self.assertNotIn(leak, url + back_home)
     def test_no_changes_is_said_only_when_a_reachable_hub_had_none(self):
         """ux r7: "No changes from the hub yet." on a page the hub couldn't be asked for was a false claim."""
         js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
