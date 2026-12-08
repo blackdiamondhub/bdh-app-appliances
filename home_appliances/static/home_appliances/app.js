@@ -398,8 +398,8 @@
   function clearMain() {
     chartUrl = null; clearTimeout(chartTimer); staged = false; sheetOpen = false;
     var down = $(".ha-hubdown", main) ? hubDownNote() : "";
-    /* A detail page keeps its way back to the overview (the wall has no browser back); the overview has none. */
-    var back = main.classList.contains("ha-detail") && $(".ha-back", main) ? $(".ha-back", main).outerHTML : "";
+    /* Every page but the overview keeps its own way back (the wall has no browser back); the overview has none. */
+    var back = $(".ha-back", main) ? $(".ha-back", main).outerHTML : "";
     main.innerHTML = back + down + '<section class="ha-down" role="status"><p class="ha-empty-big">' + CANT + "</p>" +
       '<p class="ha-muted">This page keeps trying by itself.</p>' +
       '<button type="button" class="ha-btn" data-ha-retry>Try now</button></section>';

@@ -340,9 +340,11 @@ def hub_down_past_deadline(browser):
     for name, query, vp in (("overview-1920", "?fx=hub_unreachable&as=admin", WALL),
                             ("detail-1920", "a/arctic-hp1/?fx=hub_unreachable&as=admin", WALL),
                             ("detail-390", "a/arctic-hp1/?fx=hub_unreachable&as=admin&tab=history", PHONE),
-                            ("changes-390", "a/arctic-hp1/?fx=hub_unreachable&as=admin&tab=changes", PHONE)):
+                            ("changes-390", "a/arctic-hp1/?fx=hub_unreachable&as=admin&tab=changes", PHONE),
+                            ("allchanges-1920", "a/arctic-hp1/changes?fx=hub_unreachable&as=admin", WALL),
+                            ("details-1920", "a/arctic-hp1/details?fx=hub_unreachable&as=admin", WALL)):
         c = Check(browser, f"hub down past the deadline ({name})", vp, query)
-        if name.startswith(("detail-1920", "changes")):
+        if name.startswith(("detail-1920", "changes", "allchanges")):
             text = c.page.locator("main").inner_text()
             c.expect(NO_CHANGES not in text, "before the deadline: claims no changes while the hub can't be asked")
             c.expect(c.page.locator("[data-ha-nochanges]").first.inner_text() == "Couldn't load just now.",
@@ -363,11 +365,14 @@ def hub_down_past_deadline(browser):
             if (!b) return null; const r = b.getBoundingClientRect();
             return {text: b.innerText.trim(), h: r.height, above: !!n && r.bottom <= n.getBoundingClientRect().top + 1,
                     href: b.getAttribute("href")}; }""")
-        if name.startswith("overview"):
+        want = {"overview": None, "detail": ("‹ All appliances", "/home_appliances"),
+                "changes": ("‹ All appliances", "/home_appliances"),  # the detail page's own Changes tab
+                "allchanges": ("‹ Heat pump 1", "/a/arctic-hp1"), "details": ("‹ Heat pump 1", "/a/arctic-hp1")}[name.split("-")[0]]
+        if want is None:
             c.expect(back is None, f"the cleared overview has a back link: {back}")
         else:
-            c.expect(back and back["text"] == "‹ All appliances" and back["h"] >= 48 and back["above"]
-                     and back["href"].rstrip("/").endswith("home_appliances"), f"no way back on the cleared detail: {back}")
+            c.expect(back and back["text"] == want[0] and back["h"] >= 48 and back["above"]
+                     and back["href"].rstrip("/").endswith(want[1]), f"no way back on the cleared {name}: {back}")
         c.page.screenshot(path=f"/out/hubdown-past30-{name}.png", full_page=False)
         out.append(c.close())
     return out

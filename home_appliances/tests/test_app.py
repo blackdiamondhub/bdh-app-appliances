@@ -534,20 +534,27 @@ class Pages(SimpleTestCase):
         self.assertIs(body["unreachable"], True)
         self.assertIsNotNone(body["rev"])
 
-    def test_a_cleared_detail_page_keeps_its_way_back(self):
-        """ux r8: past the deadline the wall had no way back from a cleared detail page. clearMain keeps the
-        detail page's "‹ All appliances" (above the hub-down note); the overview has none to keep."""
+    def test_every_cleared_page_but_the_overview_keeps_its_way_back(self):
+        """ux r8 + lead: past the deadline the wall had no way back from a cleared page. clearMain keeps the page's
+        own back link (above the hub-down note); the overview has none. Every page kind is listed here, so a new
+        page without a back link fails."""
         js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
         clear = js[js.index("function clearMain("):js.index("function clearDerived(")]
-        self.assertIn('main.classList.contains("ha-detail") && $(".ha-back", main)', clear)
+        self.assertIn('var back = $(".ha-back", main) ? $(".ha-back", main).outerHTML : ""', clear)
         self.assertIn("main.innerHTML = back + down + ", clear)
-        detail = self.page(views.detail, "hub_unreachable", ADMIN, "arctic-hp1")
-        self.assertRegex(detail, r'<main class="ha-app ha-detail"')
-        self.assertRegex(detail, r'<a class="ha-back" href="[^"]*">‹ All appliances</a>')
-        overview = self.page(views.index, "hub_unreachable", ADMIN)
-        self.assertNotIn("ha-back", overview)
-        self.assertNotIn("ha-detail", re.search(r"<main [^>]*>", overview).group(0))
-
+        pages = {"index": (views.index, (), None),
+                 "detail": (views.detail, ("arctic-hp1",), "‹ All appliances"),
+                 "changes": (views.changes, ("arctic-hp1",), "‹ Heat pump 1"),
+                 "details": (views.details, ("arctic-hp1",), "‹ Heat pump 1")}
+        html_views = {p.name for p in __import__("home_appliances.urls", fromlist=["urlpatterns"]).urlpatterns
+                      if p.callback.__name__ in ("index", "detail", "changes", "details", "chart", "rev", "action")}
+        self.assertEqual({n.replace("home_appliances_", "") for n in html_views} - {"chart", "rev", "action"}, set(pages),
+                         "a page kind isn't covered here")
+        for name, (view, args, back) in pages.items():
+            with self.subTest(page=name):
+                body = self.page(view, "hub_unreachable", ADMIN, *args)
+                links = re.findall(r'<a class="ha-back" href="[^"]*">([^<]*)</a>', body)
+                self.assertEqual(links, [back] if back else [])
     def test_no_changes_is_said_only_when_a_reachable_hub_had_none(self):
         """ux r7: "No changes from the hub yet." on a page the hub couldn't be asked for was a false claim."""
         js = (pathlib.Path(views.__file__).parent / "static/home_appliances/app.js").read_text()
