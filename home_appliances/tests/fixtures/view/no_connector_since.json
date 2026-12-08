@@ -1,0 +1,161 @@
+{
+ "rev": 41,
+ "units": "metric",
+ "tz": "America/Vancouver",
+ "now": "2026-12-08T10:27:00",
+ "found": [],
+ "hub_incidents": [],
+ "appliances": [
+  {
+   "key": "arctic-hp1",
+   "type": "heat_pump/1",
+   "name": "Heat pump 1",
+   "verdict": "unknown",
+   "headline": "",
+   "connector": {
+    "state": "none",
+    "since": "-9d"
+   },
+   "source": "connector",
+   "guest_shared": true,
+   "values": {},
+   "identity": [
+    {
+     "name": "name",
+     "label": "Name",
+     "value": "Heat pump 1",
+     "source": "admin",
+     "edited": true
+    },
+    {
+     "name": "room",
+     "label": "Room",
+     "value": "North wall",
+     "source": "connector"
+    },
+    {
+     "name": "model",
+     "label": "Model",
+     "value": "Arctic 040ZA",
+     "source": "device"
+    },
+    {
+     "name": "serial",
+     "label": "Serial",
+     "value": "••••••0412",
+     "source": "device",
+     "masked": true
+    }
+   ],
+   "recent_events": [
+    {
+     "at": "-2h",
+     "label": "Defrost finished",
+     "text": "4 minutes"
+    },
+    {
+     "at": "-5h",
+     "label": "Defrost started"
+    }
+   ],
+   "history": {
+    "gaps": [
+     [
+      "-14h",
+      "-12h"
+     ]
+    ],
+    "series": {
+     "outdoor_temp": {
+      "amp": 3
+     },
+     "cop": {
+      "amp": 0.6,
+      "min": 1.2
+     },
+     "power_w": {
+      "amp": 700,
+      "min": 0
+     },
+     "heat_out_w": {
+      "amp": 2000,
+      "min": 0
+     }
+    }
+   }
+  },
+  {
+   "key": "govee-deck",
+   "type": "lights/1",
+   "name": "Deck lights",
+   "verdict": "good",
+   "headline": "Working normally.",
+   "connector": {
+    "state": "bound",
+    "title": "Govee"
+   },
+   "source": "cloud",
+   "guest_shared": true,
+   "values": {
+    "online": [
+     true,
+     "-4m"
+    ],
+    "on": [
+     true,
+     "-4m"
+    ],
+    "brightness_pct": [
+     60,
+     "-4m"
+    ]
+   },
+   "control_state": "ok",
+   "controls": {
+    "power": {
+     "guest": true
+    },
+    "brightness_pct": {
+     "guest": true
+    }
+   },
+   "vendor": {
+    "title": "Govee",
+    "nav": "hub_app",
+    "args": [
+     "govee"
+    ],
+    "guest": true
+   },
+   "history": {
+    "bands": {
+     "on": [
+      [
+       "-31d",
+       false
+      ],
+      [
+       "-26h",
+       true
+      ],
+      [
+       "-16h",
+       false
+      ],
+      [
+       "-3h",
+       true
+      ]
+     ]
+    },
+    "series": {
+     "brightness_pct": {
+      "amp": 20,
+      "min": 0,
+      "max": 100
+     }
+    }
+   }
+  }
+ ]
+}

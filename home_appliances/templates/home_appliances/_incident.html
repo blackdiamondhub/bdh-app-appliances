@@ -1,0 +1,26 @@
+{% comment %} One alert or maintenance row (ux §2.3). key: the appliance key, for the how-to sheet. {% endcomment %}
+<div class="ha-inc ha-sev-{{ i.severity }}">
+  <span class="ha-inc-ic" aria-hidden="true"><svg><use href="#ha-i-{{ i.icon }}"/></svg></span>
+  <div class="ha-inc-body">
+    <div class="ha-eyebrow">{{ i.word }}</div>
+    <div class="ha-inc-title">{{ i.title }}</div>
+    {% if i.text and i.text != i.title %}<div class="ha-muted">{{ i.text }}</div>{% endif %}
+    {% if i.due %}<div class="ha-muted">{{ i.due }}</div>{% endif %}
+    {% if i.hidden_line %}<div class="ha-hidden-line">{% if i.hidden_line.since %}<span>{{ i.hidden_line.since }}<span class="ha-dot"> ·</span></span>{% endif %}{% include "home_appliances/_nav.html" with l=i.hidden_line.link %}</div>{% endif %}
+    {% if i.acked %}<div class="ha-muted ha-small">{{ i.acked }}</div>{% endif %}
+  </div>
+  <div class="ha-inc-actions">
+    {% if i.guide or i.steps %}<button type="button" class="ha-btn" data-ha-sheet="howto-{{ key }}-{{ i.id }}">How-to</button>{% endif %}
+    {% if i.ackable %}<button type="button" class="ha-btn" data-ha-act="incident_ack" data-id="{{ i.id }}">Acknowledge</button>{% endif %}
+  </div>
+  {% if i.guide or i.steps %}
+  <template id="ha-sheet-howto-{{ key }}-{{ i.id }}">
+    <h2 class="ha-sheet-title">{% if i.guide %}{{ i.guide.title }}{% else %}{{ i.title }}{% endif %}</h2>
+    <div class="ha-sheet-cols">
+      {% if i.steps %}<ol class="ha-steps">{% for s in i.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
+      {% if i.guide.qr %}<figure class="ha-qr">{{ i.guide.qr|safe }}<figcaption>Scan for these steps on your phone</figcaption></figure>{% endif %}
+    </div>
+    {% if i.guide.manual %}<p>{% include "home_appliances/_nav.html" with l=i.guide.manual %}</p>{% endif %}
+  </template>
+  {% endif %}
+</div>

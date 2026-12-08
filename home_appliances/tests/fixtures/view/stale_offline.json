@@ -1,0 +1,370 @@
+{
+ "rev": 41,
+ "units": "metric",
+ "tz": "America/Vancouver",
+ "now": "2026-12-08T10:27:00",
+ "found": [],
+ "hub_incidents": [],
+ "appliances": [
+  {
+   "key": "arctic-hp1",
+   "type": "heat_pump/1",
+   "name": "Heat pump 1",
+   "verdict": "unknown",
+   "headline": "",
+   "connector": {
+    "state": "stopped",
+    "title": "Arctic"
+   },
+   "source": "connector",
+   "guest_shared": true,
+   "values": {
+    "online": [
+     true,
+     "-3h"
+    ],
+    "working_mode": [
+     "hot_water_heating",
+     "-3h"
+    ],
+    "operation": [
+     "heating",
+     "-3h"
+    ],
+    "compressor_on": [
+     true,
+     "-3h"
+    ],
+    "compressor_hz": [
+     58,
+     "-3h"
+    ],
+    "outlet_temp": [
+     42.5,
+     "-3h"
+    ],
+    "inlet_temp": [
+     37.8,
+     "-3h"
+    ],
+    "tank_temp": [
+     45.2,
+     "-3h"
+    ],
+    "outdoor_temp": [
+     -6.5,
+     "-3h"
+    ],
+    "setpoint": [
+     45,
+     "-3h"
+    ],
+    "power_w": [
+     2150,
+     "-3h"
+    ],
+    "heat_out_w": [
+     6900,
+     "-3h"
+    ],
+    "cop": [
+     3.2,
+     "-3h"
+    ],
+    "cop_source": [
+     "calculated",
+     "-3h"
+    ],
+    "flow_lpm": [
+     22.4,
+     "-3h"
+    ],
+    "fan_rpm": [
+     640,
+     "-3h"
+    ],
+    "defrost_on": [
+     false,
+     "-3h"
+    ],
+    "fault_codes": [
+     [],
+     "-3h"
+    ]
+   },
+   "identity": [
+    {
+     "name": "name",
+     "label": "Name",
+     "value": "Heat pump 1",
+     "source": "admin",
+     "edited": true
+    },
+    {
+     "name": "room",
+     "label": "Room",
+     "value": "North wall",
+     "source": "connector"
+    },
+    {
+     "name": "model",
+     "label": "Model",
+     "value": "Arctic 040ZA",
+     "source": "device"
+    },
+    {
+     "name": "serial",
+     "label": "Serial",
+     "value": "••••••0412",
+     "source": "device",
+     "masked": true
+    }
+   ],
+   "recent_events": [
+    {
+     "at": "-2h",
+     "label": "Defrost finished",
+     "text": "4 minutes"
+    },
+    {
+     "at": "-5h",
+     "label": "Defrost started"
+    }
+   ],
+   "history": {
+    "gaps": [
+     [
+      "-14h",
+      "-12h"
+     ]
+    ],
+    "series": {
+     "outdoor_temp": {
+      "amp": 3
+     },
+     "cop": {
+      "amp": 0.6,
+      "min": 1.2
+     },
+     "power_w": {
+      "amp": 700,
+      "min": 0
+     },
+     "heat_out_w": {
+      "amp": 2000,
+      "min": 0
+     }
+    }
+   }
+  },
+  {
+   "key": "rheem-wh",
+   "type": "water_heater/1",
+   "name": "Water heater",
+   "verdict": "unknown",
+   "headline": "",
+   "connector": {
+    "state": "bound",
+    "title": "Rheem"
+   },
+   "source": "esphome",
+   "guest_shared": false,
+   "sensitivity": "normal",
+   "values": {
+    "online": [
+     true,
+     "-2h"
+    ],
+    "mode": [
+     "electric",
+     "-2h"
+    ],
+    "mode_setting": [
+     "electric",
+     "-2h"
+    ],
+    "hot_water_pct": [
+     72,
+     "-2h"
+    ],
+    "upper_tank_temp": [
+     52.5,
+     "-2h"
+    ],
+    "lower_tank_temp": [
+     38.4,
+     "-2h"
+    ],
+    "ambient_temp": [
+     14.2,
+     "-2h"
+    ],
+    "evaporator_temp": [
+     9.0,
+     "-2h"
+    ],
+    "suction_temp": [
+     7.5,
+     "-2h"
+    ],
+    "discharge_temp": [
+     61.0,
+     "-2h"
+    ],
+    "power_w": [
+     0,
+     "-2h"
+    ],
+    "compressor_on": [
+     false,
+     "-2h"
+    ],
+    "element_on": [
+     false,
+     "-2h"
+    ],
+    "setpoint": [
+     51.5,
+     "-2h"
+    ],
+    "alarm_codes": [
+     [],
+     "-2h"
+    ],
+    "vacation_on": [
+     false,
+     "-2h"
+    ]
+   },
+   "control_state": "ok",
+   "controls": {
+    "mode": {
+     "guest": false,
+     "budget": "3 of 4 mode changes left today",
+     "soft": true
+    },
+    "setpoint": {
+     "guest": false,
+     "budget": "5 of 6 temperature changes left today",
+     "soft": true,
+     "grid": {
+      "lo": 43.5,
+      "hi": 60,
+      "step": 0.5
+     }
+    },
+    "vacation": {
+     "guest": false
+    }
+   },
+   "override": null,
+   "stay": "Guests are staying now. They'll notice a change in hot water.",
+   "force_text": "This goes over today's limit, which protects the compressor. Send it anyway?",
+   "incidents": [],
+   "identity": [
+    {
+     "name": "name",
+     "label": "Name",
+     "value": "Water heater",
+     "source": "admin",
+     "edited": true
+    },
+    {
+     "name": "room",
+     "label": "Room",
+     "value": "Mechanical room",
+     "source": "connector"
+    },
+    {
+     "name": "model",
+     "label": "Model",
+     "value": "Rheem ProTerra 50 gal",
+     "source": "device"
+    },
+    {
+     "name": "serial",
+     "label": "Serial",
+     "value": "••••••3417",
+     "source": "device",
+     "masked": true
+    }
+   ],
+   "changes": [
+    {
+     "at": "-50m",
+     "control": "mode",
+     "value": "eco",
+     "who": "Stefan",
+     "state": "observed"
+    },
+    {
+     "at": "-1d",
+     "control": "setpoint",
+     "value": 51.5,
+     "who": "Stefan",
+     "state": "observed"
+    },
+    {
+     "at": "-3d",
+     "control": "mode",
+     "value": "high_demand",
+     "who": "Stefan",
+     "state": "observed",
+     "forced": true
+    },
+    {
+     "at": "-4d",
+     "control": "vacation",
+     "value": false,
+     "who": "Stefan",
+     "state": "timed_out"
+    }
+   ],
+   "recent_events": [
+    {
+     "at": "-40m",
+     "label": "Mode changed at the heater",
+     "text": "Electric"
+    }
+   ],
+   "history": {
+    "gaps": [
+     [
+      "-9h",
+      "-8h"
+     ]
+    ],
+    "bands": {
+     "mode_setting": [
+      [
+       "-31d",
+       "eco"
+      ],
+      [
+       "-3d",
+       "high_demand"
+      ],
+      [
+       "-66h",
+       "eco"
+      ],
+      [
+       "-40m",
+       "electric"
+      ]
+     ]
+    },
+    "series": {
+     "hot_water_pct": {
+      "amp": 18,
+      "min": 5,
+      "max": 100
+     },
+     "upper_tank_temp": {
+      "amp": 4
+     }
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,61 @@
+{% comment %} Controls (ux §5; M3 behaviour and words). Admin: disabled with the reason. Guest: only shared, usable ones. {% endcomment %}
+<section class="ha-panel ha-controls{% if not k.enabled %} ha-off{% endif %}" data-tab="now" aria-label="Controls" data-key="{{ k.key }}">
+  <h3>Controls</h3>
+  {% if k.note %}<div class="ha-note ha-note-ctl"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-info"/></svg><span class="ha-grow">{{ k.note.text }}{% if k.note.link %} {% include "home_appliances/_nav.html" with l=k.note.link %}{% endif %}</span></div>{% endif %}
+  {% if k.override %}
+  <div class="ha-override" role="status">
+    <p>{{ k.override.text }}</p>
+    <div class="ha-row">
+      <button type="button" class="ha-btn ha-primary" data-ha-act="set_back" data-id="{{ k.override.id }}" data-control="{{ k.override.control }}" data-value="{{ k.override.value }}">{{ k.override.set_back }}</button>
+      <button type="button" class="ha-btn" data-ha-act="override_keep" data-id="{{ k.override.id }}">{{ k.override.keep }}</button>
+    </div>
+    <div class="ha-result" aria-live="polite"></div>
+  </div>
+  {% endif %}
+  {% for r in k.rows %}
+  <div class="ha-ctl" data-control="{{ r.name }}">
+    {% if r.kind == "segment" %}
+    <div class="ha-lbl" id="ha-l-{{ r.name }}">{{ r.label }}</div>
+    <div class="ha-seg" role="radiogroup" aria-labelledby="ha-l-{{ r.name }}">
+      {% for o in r.options %}<button type="button" role="radio" aria-checked="{% if o.reported %}true{% else %}false{% endif %}" class="{% if o.reported %}ha-reported{% endif %}" data-value="{{ o.value }}" data-label="{{ o.label }}"{% if not k.enabled or r.cap %} disabled{% endif %}>{{ o.label }}<small>{{ o.line }}</small></button>{% endfor %}
+    </div>
+    {% elif r.kind == "stepper" %}
+    <div class="ha-lbl" id="ha-l-{{ r.name }}">{{ r.label }}</div>
+    <div class="ha-stepper" role="group" aria-labelledby="ha-l-{{ r.name }}" data-value="{{ r.value|default_if_none:'' }}" data-lo="{{ r.lo }}" data-hi="{{ r.hi }}" data-step="{{ r.step }}" data-imperial="{% if r.imperial %}1{% else %}0{% endif %}" data-unit="{{ r.unit }}" data-stops="{{ r.stops }}" data-scald="{{ r.scald_c }}">
+      <button type="button" class="ha-btn" data-step-dir="-1" aria-label="Lower"{% if not k.enabled or r.cap %} disabled{% endif %}>−</button>
+      <span class="ha-val" aria-live="polite">{{ r.text }}</span>
+      <button type="button" class="ha-btn" data-step-dir="1" aria-label="Higher"{% if not k.enabled or r.cap %} disabled{% endif %}>+</button>
+    </div>
+    <div class="ha-scald"{% if not r.value or r.value <= r.scald_c %} hidden{% endif %}><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-warn"/></svg>{{ r.scald }}</div>
+    {% elif r.kind == "switch" %}
+    <div class="ha-trow"><span class="ha-grow ha-lbl" id="ha-l-{{ r.name }}">{{ r.label }} <b>{% if r.on %}On{% else %}Off{% endif %}</b></span>
+      <button type="button" class="ha-toggle{% if r.on %} ha-on{% endif %}" role="switch" aria-checked="{% if r.on %}true{% else %}false{% endif %}" aria-labelledby="ha-l-{{ r.name }}" data-value="{% if r.on %}false{% else %}true{% endif %}" data-label="{% if r.on %}Turn off vacation{% else %}Turn on vacation{% endif %}"{% if not k.enabled %} disabled{% endif %}></button></div>
+    {% elif r.kind == "power" %}
+    <div class="ha-trow"><span class="ha-grow ha-lbl">{{ r.label }} <b>{% if r.on %}On{% else %}Off{% endif %}</b></span>
+      <button type="button" class="ha-btn" data-ha-act="command" data-control="power" data-value="{% if r.value %}true{% else %}false{% endif %}"{% if not k.enabled %} disabled{% endif %}>{{ r.text }}</button></div>
+    {% elif r.kind == "chips" %}
+    <div class="ha-lbl" id="ha-l-{{ r.name }}">{{ r.label }}{% if r.between %} · {{ r.between }}{% endif %}</div>
+    <div class="ha-chips" role="radiogroup" aria-labelledby="ha-l-{{ r.name }}">
+      {% for ch in r.chips %}<button type="button" class="ha-chip{% if ch.sel %} ha-sel{% endif %}" role="radio" aria-checked="{% if ch.sel %}true{% else %}false{% endif %}" data-ha-act="command" data-control="{{ r.name }}" data-value="{{ ch.value }}"{% if not k.enabled %} disabled{% endif %}>{{ ch.label }}</button>{% endfor %}
+    </div>
+    {% endif %}
+    {% if r.budget %}<div class="ha-budget"><span>{{ r.budget }}</span>{% if r.soft and k.force_text %}<button type="button" class="ha-btn ha-btn-ghost" data-ha-force="{{ r.name }}">Send anyway</button>{% endif %}</div>{% endif %}
+    {% if r.soft and r.budget and k.force_text %}
+    <div class="ha-pop" data-ha-forcebox="{{ r.name }}" hidden>
+      <div class="ha-pop-scrim" data-ha-wait></div>
+      <div class="ha-pop-box" role="dialog" aria-modal="true" aria-label="Send anyway: {{ r.label }}">
+        <p><b>{{ r.label }}:</b> {{ k.force_text }}</p>
+        <div class="ha-row"><button type="button" class="ha-btn ha-primary" data-ha-force-send>Send anyway</button><button type="button" class="ha-btn" data-ha-wait>Wait</button></div>
+      </div>
+    </div>
+    {% endif %}
+    {% if r.cap %}<div class="ha-cap"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg>{{ r.cap }}</div>{% endif %}
+  </div>
+  {% endfor %}
+  {% if k.stay %}<div class="ha-stay" data-ha-stay hidden><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-warn"/></svg>{{ k.stay }}</div>{% endif %}
+  <div class="ha-sendrow" hidden>
+    <button type="button" class="ha-btn ha-primary" data-ha-send>Set</button>
+    <button type="button" class="ha-btn ha-btn-text" data-ha-cancel>Cancel</button>
+    <span class="ha-result" aria-live="polite"></span>
+  </div>
+</section>

@@ -1,0 +1,24 @@
+{% comment %} One appliance card (ux §2.1). A card with an inner action or link makes the name the link (no nested links). {% endcomment %}
+{% url 'home_appliances_detail' c.key as href %}
+{% with inner=c.action|default:c.lines|default:c.vendor_line %}
+<{% if inner %}div{% else %}a href="{{ href }}"{% endif %} class="ha-card{% if c.stale %} ha-card-stale{% endif %}" data-key="{{ c.key }}" data-guard-read="{{ c.key }}">
+  <div class="ha-head">
+    <span class="ha-glyph" aria-hidden="true"><svg><use href="#ha-i-{{ c.glyph }}"/></svg></span>
+    {% if inner %}<a class="ha-name" href="{{ href }}">{{ c.name }}</a>{% else %}<span class="ha-name">{{ c.name }}</span>{% endif %}
+    {% include "home_appliances/_pill.html" with p=c.pill %}
+  </div>
+  {% if c.headline %}<div class="ha-headline">{% if c.stale %}<span class="ha-staleword"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg>{{ c.headline }}</span>{% else %}{{ c.headline }}{% endif %}</div>{% endif %}
+  {% if c.show_values %}
+  <div class="ha-reading"><span class="ha-v">{{ c.big_v }}</span>{% if c.big_u %}<span class="ha-u">{{ c.big_u }}</span>{% endif %}</div>
+  {% if c.facts or c.vendor_line %}<div class="ha-facts">
+    {% for f in c.facts %}{% if f.warn %}<span class="ha-warnword"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-warn"/></svg>{{ f.value }}</span>{% elif f.label %}<span>{{ f.label }} <b>{{ f.value }}</b></span>{% else %}<span><b>{{ f.value }}</b></span>{% endif %}{% endfor %}
+    {% if c.vendor_line %}<span>{{ c.vendor_line.text }} {% include "home_appliances/_nav.html" with l=c.vendor_line.link %}</span>{% endif %}
+  </div>{% endif %}
+  {% endif %}
+  {% for line in c.lines %}<div class="ha-cardline">{% if line.text %}<span>{{ line.text }}</span> {% endif %}{% if line.link %}{% include "home_appliances/_nav.html" with l=line.link %}{% endif %}</div>{% endfor %}
+  {% if c.spark_path %}<div class="ha-spark" aria-hidden="true" data-guard-history="{{ c.key }}"><svg viewBox="0 0 560 46" preserveAspectRatio="none"><path d="{{ c.spark_path }}" vector-effect="non-scaling-stroke"/></svg><span>24 h</span></div>{% endif %}
+  <div class="ha-foot"><span class="ha-grow">{% if c.as_of_clock %}<span class="ha-asof-ic"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg>{{ c.as_of }}</span>{% else %}{{ c.as_of }}{% endif %}</span>
+    {% if c.action %}<button type="button" class="ha-btn" data-ha-act="command" data-key="{{ c.key }}" data-control="{{ c.action.control }}" data-value="{{ c.action.value|yesno:'true,false' }}">{{ c.action.text }}</button>{% endif %}
+    <span class="ha-chev" aria-hidden="true">›</span></div>
+</{% if inner %}div{% else %}a{% endif %}>
+{% endwith %}

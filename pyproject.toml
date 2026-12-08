@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-appliances"
-version = "0.1.0b1"
+version = "0.1.0b2"
 description = "BlackDiamondHub app: your appliances (heat pumps, water heater, lights, pet feeder) at a glance"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
-dependencies = ["bdh-sdk>=0.60,<1"]
+dependencies = ["bdh-sdk>=0.66.0b2,<1", "segno>=1.6,<2"]
 
 [project.urls]
 Source = "https://github.com/blackdiamondhub/bdh-app-appliances"
@@ -21,4 +21,4 @@ home_appliances = "home_appliances.plugin:spec"
 include = ["home_appliances", "home_appliances.*"]
 
 [tool.setuptools.package-data]
-home_appliances = ["templates/**/*", "static/**/*", "migrations/*.py"]
+home_appliances = ["templates/**/*", "static/**/*", "migrations/*.py", "tests/fixtures/**/*"]

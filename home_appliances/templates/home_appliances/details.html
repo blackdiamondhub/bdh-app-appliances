@@ -1,0 +1,36 @@
+{% extends "base.html" %}{% load static %}
+{% block title %}Details · {{ card.name }}{% endblock %}
+{% block navbar_title %}{{ card.name }}{% endblock %}
+{% block body_class %}ha-body{% if night %} theme-night{% endif %}{% endblock %}
+{% block extra_head %}{% include "home_appliances/_head.html" %}{% endblock %}
+{% block content %}
+{% include "home_appliances/_icons.html" %}
+<main class="ha-app ha-narrow" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}" data-guard-admin="admin" data-guard-read="{{ a.key }}">
+  <h1 class="visually-hidden">Details of {{ card.name }}</h1>
+  <a class="ha-back" href="{% url 'home_appliances_detail' a.key %}">‹ {{ card.name }}</a>
+  <section class="ha-panel">
+    <h3>Details</h3>
+    <p class="ha-muted">What the hub calls this appliance and how it's described. The connector's own values come back with Reset.</p>
+    {% if error %}<div class="ha-note ha-note-warn" role="alert"><svg class="ha-ic" aria-hidden="true"><use href="#ha-i-info"/></svg><span class="ha-grow">{{ error }}</span></div>{% endif %}
+    <form method="post" class="ha-form">{% csrf_token %}
+      {% for f in fields %}
+      <div class="ha-field">
+        <label for="ha-f-{{ f.name }}">{{ f.label }}</label>
+        {% if f.masked %}
+        <input id="ha-f-{{ f.name }}" value="{{ f.value }}" readonly aria-describedby="ha-s-{{ f.name }}">
+        <div class="ha-small ha-muted" id="ha-s-{{ f.name }}">{{ f.source }} · Shown in full only on the appliance.</div>
+        {% else %}
+        <div class="ha-frow"><input id="ha-f-{{ f.name }}" name="{{ f.name }}" value="{{ f.value }}" aria-describedby="ha-s-{{ f.name }}">
+          {% if f.edited %}<button type="submit" class="ha-btn" name="reset" value="{{ f.name }}">Reset</button>{% endif %}</div>
+        <div class="ha-small ha-muted" id="ha-s-{{ f.name }}">{{ f.source }}</div>
+        {% endif %}
+      </div>
+      {% empty %}
+      <p class="ha-muted">Its connector doesn't describe this appliance.</p>
+      {% endfor %}
+      {% if fields %}<div class="ha-row"><button type="submit" class="ha-btn ha-primary">Save</button><a class="ha-btn ha-btn-text" href="{% url 'home_appliances_detail' a.key %}">Cancel</a></div>{% endif %}
+    </form>
+  </section>
+</main>
+<script src="{% static 'home_appliances/app.js' %}" defer></script>
+{% endblock %}

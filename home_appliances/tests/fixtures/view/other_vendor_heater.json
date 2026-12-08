@@ -1,0 +1,150 @@
+{
+ "rev": 41,
+ "units": "imperial",
+ "tz": "America/Vancouver",
+ "now": "2026-12-08T10:27:00",
+ "found": [],
+ "hub_incidents": [],
+ "appliances": [
+  {
+   "key": "tankco-wh",
+   "type": "tankco.water_heater/1",
+   "extends": "water_heater/1",
+   "name": "Water heater",
+   "verdict": "good",
+   "headline": "Working normally.",
+   "connector": {
+    "state": "bound",
+    "title": "TankCo"
+   },
+   "source": "cloud",
+   "guest_shared": false,
+   "values": {
+    "online": [
+     true,
+     "-3m"
+    ],
+    "mode": [
+     "electric",
+     "-3m"
+    ],
+    "mode_setting": [
+     "electric",
+     "-3m"
+    ],
+    "upper_tank_temp": [
+     53.9,
+     "-3m"
+    ],
+    "setpoint": [
+     54.444444,
+     "-3m"
+    ],
+    "element_on": [
+     true,
+     "-3m"
+    ],
+    "tankco_anode_health_pct": [
+     82,
+     "-3m"
+    ],
+    "tankco_inlet_water_temp": [
+     9.5,
+     "-3m"
+    ],
+    "tankco_boost_minutes_left": [
+     null,
+     "-3m"
+    ]
+   },
+   "sensor_defs": {
+    "tankco_anode_health_pct": {
+     "kind": "num",
+     "unit": "%",
+     "label": "Anode rod"
+    },
+    "tankco_inlet_water_temp": {
+     "kind": "num",
+     "unit": "°C",
+     "label": "Cold water in"
+    },
+    "tankco_boost_minutes_left": {
+     "kind": "num",
+     "unit": "min"
+    }
+   },
+   "control_state": "ok",
+   "controls": {
+    "mode": {
+     "guest": false,
+     "budget": "4 of 4 mode changes left today",
+     "values": [
+      "electric",
+      "off",
+      {
+       "id": "boost",
+       "label": "Boost",
+       "description": "Both elements for an hour, then back to Electric."
+      }
+     ]
+    },
+    "setpoint": {
+     "guest": false,
+     "budget": "6 of 6 temperature changes left today",
+     "grid": {
+      "lo": 43.333333,
+      "hi": 60.0,
+      "step": 0.555556
+     }
+    }
+   },
+   "identity": [
+    {
+     "name": "name",
+     "label": "Name",
+     "value": "Water heater",
+     "source": "connector"
+    },
+    {
+     "name": "model",
+     "label": "Model",
+     "value": "TankCo E40",
+     "source": "device"
+    }
+   ],
+   "changes": [
+    {
+     "at": "-2d",
+     "control": "setpoint",
+     "value": 54.444444,
+     "who": "Stefan",
+     "state": "observed"
+    }
+   ],
+   "history": {
+    "gaps": [],
+    "bands": {
+     "mode_setting": [
+      [
+       "-31d",
+       "electric"
+      ],
+      [
+       "-5h",
+       "boost"
+      ],
+      [
+       "-4h",
+       "electric"
+      ]
+     ]
+    },
+    "series": {
+     "upper_tank_temp": {
+      "amp": 3
+     }
+    }
+   }
+  }
+ ]
+}

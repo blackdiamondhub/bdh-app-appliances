@@ -1,0 +1,3 @@
+{% comment %} History refused (ux §3.15). The server renders it in place of the charts, and the page clones the same
+markup (template #ha-nohistory) when a poll or chart fetch is refused, so the two always say the same thing. {% endcomment %}
+<p class="ha-muted ha-noaccess-line" role="status">{{ nh.text }}{% if nh.link %} {% include "home_appliances/_nav.html" with l=nh.link %}{% endif %}</p>
