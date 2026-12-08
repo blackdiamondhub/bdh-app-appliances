@@ -8,6 +8,7 @@
 <main class="ha-app" data-rev="{{ rev }}" data-rev-url="{% url 'home_appliances_rev' %}" data-role="{{ role }}" data-index-url="{% url 'home_appliances_index' %}"{% if down %} data-down="1"{% endif %}{% if is_admin %} data-guard-admin="admin"{% endif %}>
   <h1 class="visually-hidden">Appliances</h1>
   {% if down %}
+  {% if back %}<a class="ha-back" href="{% url 'home_appliances_index' %}">‹ All appliances</a>{% endif %}
   <section class="ha-down" role="status">
     <svg class="ha-ic" aria-hidden="true"><use href="#ha-i-clock"/></svg>
     <p class="ha-empty-big">Can't reach the hub right now.</p>

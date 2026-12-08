@@ -32,6 +32,24 @@ GUEST_USER = SimpleNamespace(is_authenticated=False, is_active=False, is_staff=F
 LEAKS = re.compile(r"\b(None|null|undefined|NaN|True|False|nan)\b")
 SENSOR_KEYS = sorted({s for t in labels.SENSOR_LABELS.values() for s in t if "_" in s}, key=len, reverse=True)
 
+class SessionRequestFactory(RequestFactory):
+    """Requests with a session, as a real one has after SessionMiddleware. app-ci runs these tests under the
+    hub's settings too, whose context processors read ``request.session`` on every render."""
+
+    def request(self, **request):
+        from django.contrib.sessions.backends.signed_cookies import SessionStore
+
+        req = super().request(**request)
+        req.session = SessionStore()
+        return req
+
+
+def app_main(body):
+    """The app's own ``<main class="ha-app">`` element, without the shell around it (SDK or hub base.html)."""
+    m = re.search(r'(?s)<main class="ha-app[ "].*</main>', body)
+    assert m, "no <main class=\"ha-app\"> on the page"
+    return m.group(0)
+
 
 def visible_text(body):
     """What a person can read: tag text plus the how-to templates; no attributes, scripts or styles."""
@@ -49,7 +67,7 @@ def reported(contract):
 
 
 class Pages(SimpleTestCase):
-    factory = RequestFactory()
+    factory = SessionRequestFactory()
 
     def call(self, view, fixture, role=ADMIN, *args, method="get", data=None, now=NOW, **query):
         path = "/"
@@ -80,7 +98,9 @@ class Pages(SimpleTestCase):
         self.assertIsNone(m, f"{where}: a raw value on screen: …{text[max(0, (m.start() if m else 0) - 60):(m.end() if m else 0) + 20]}…")
         for key in SENSOR_KEYS:
             self.assertNotIn(key, text, f"{where}: sensor key {key!r} on screen")
-        self.assertNotRegex(body, r'href="/(settings|appliances)\b', f"{where}: a raw hub link (use data-bdh-nav)")
+        # The app's own markup only: under the hub's settings (app-ci) the page sits in the hub's base.html,
+        # whose navbar links to /settings itself.
+        self.assertNotRegex(app_main(body), r'href="/(settings|appliances)\b', f"{where}: a raw hub link (use data-bdh-nav)")
         self.assertNotIn("{{", text, where)
         self.assertNotIn("{%", text, where)
 
@@ -101,8 +121,13 @@ class Pages(SimpleTestCase):
                             self.assert_clean(self.page(views.details, name, role, key), f"details {name} {key}")
 
     def test_night_theme_follows_hub_time(self):
-        self.assertNotIn("theme-night", self.page(views.index, "sp_like"))
-        self.assertIn("theme-night", self.page(views.index, "sp_like", now=NOW.replace(hour=20, minute=10)))
+        def body_class(body):
+            # The <body> class the app's template sets (the hub's base.html, under app-ci, mentions theme-night
+            # in its own script, so the whole page can't be searched).
+            return re.search(r'<body class="([^"]*)"', body).group(1).split()
+
+        self.assertNotIn("theme-night", body_class(self.page(views.index, "sp_like")))
+        self.assertIn("theme-night", body_class(self.page(views.index, "sp_like", now=NOW.replace(hour=20, minute=10))))
 
     # -- guests ---------------------------------------------------------------------------------------
     def test_guest_never_sees_an_unshared_heater_or_admin_parts(self):
@@ -1237,7 +1262,7 @@ class GenericContracts(SimpleTestCase):
     """The pages follow what an appliance declares and reports, per contract, never one vendor's model."""
 
     def setUp(self):
-        self.factory = RequestFactory()
+        self.factory = SessionRequestFactory()
 
     def _page(self, view, name, role, *args, **query):
         request = self.factory.get("/", query)
@@ -1813,7 +1838,7 @@ class LiveHubTests(SimpleTestCase):
         from bdh_sdk import appliances as ap
 
         live = hubdata.LiveHub()
-        with mock.patch.object(hubdata.LiveHub, "_client", return_value=(Client(), ap.HubError)):
+        with mock.patch.object(ap, "client", Client()):
             a = live.view(ADMIN)["appliances"][0]
         self.assertEqual(a["extends"], "water_heater/1")
         self.assertTrue(hubdata.guest_controls_forbidden(a))
@@ -1845,3 +1870,175 @@ class LiveHubTests(SimpleTestCase):
             fake.unreachable = True
             with self.assertRaises(hubdata.HubUnavailable):
                 live.view(ADMIN)
+
+
+class HubCantAnswer(SimpleTestCase):
+    """No page 500s on a hub that can't answer (app CI's hub_smoke caught ``GET /home_appliances/`` -> 500: the
+    SDK's in-process backend raises RuntimeError when there is no broker, and LiveHub caught only HubError).
+
+    Every route x every way the hub can fail to answer, through the real LiveHub and the SDK's real broker
+    backend: an op the hub doesn't have (``unknown_op``), the broker refusing the connection, and no broker at
+    all. HTML pages render 200 with the hub-down state (admin-only pages stay 404 for guests); the JSON
+    endpoints answer their own "can't reach" shapes. A route added later without a row here fails the test."""
+
+    factory = SessionRequestFactory()
+    KEY = "hp"
+    #: name -> (view, args, method, query): every route in urls.py.
+    ROUTES = {
+        "home_appliances_index": (views.index, (), "get", {}),
+        "home_appliances_detail": (views.detail, (KEY,), "get", {}),
+        "home_appliances_changes": (views.changes, (KEY,), "get", {}),
+        "home_appliances_details": (views.details, (KEY,), "get", {}),
+        "home_appliances_chart": (views.chart, (KEY,), "get", {"range": "24h", "w": "900"}),
+        "home_appliances_rev": (views.rev, (), "get", {"keys": KEY, "h": KEY}),
+        "home_appliances_action": (views.action, (), "post", {}),
+    }
+    HTML = {"home_appliances_index", "home_appliances_detail", "home_appliances_changes", "home_appliances_details"}
+    ADMIN_ONLY = {"home_appliances_changes", "home_appliances_details"}
+
+    @staticmethod
+    def _state():
+        import time as _time
+
+        return {"appliances": [{"key": "hp", "type": "heat_pump/1", "name": "Heat pump", "observed_at": _time.time(),
+                                "values": {"online": True, "outdoor_temp": -3.0, "outlet_temp": 45.0}}]}
+
+    def backend(self, mode):
+        """The SDK's broker backend over a broker that fails the way ``mode`` says (None: no broker at all)."""
+        from bdh_sdk import rpc
+
+        if mode == "no_broker":
+            return None
+        if mode == "refused":
+            return rpc.AppliancesBackend(rpc.Client("http://127.0.0.1:1", "t", timeout=0.5, retries=0, backoff=0))
+        state = self._state
+
+        class OldHub(rpc.Client):
+            """A hub without the op (``history_unknown_op``: state works, every other op is missing)."""
+
+            def call(self, op, payload=None, *, timeout=None, deadline=None):
+                if mode == "history_unknown_op" and op == "appliances.state":
+                    return state()
+                raise rpc.BrokerError(f"unknown op {op}", code="unknown_op", status=404)
+
+        return rpc.AppliancesBackend(OldHub("http://127.0.0.1:1", "t"))
+
+    def call(self, name, role):
+        view, args, method, query = self.ROUTES[name]
+        if method == "get":
+            request = self.factory.get("/", query)
+        else:
+            request = self.factory.post("/", data="{}", content_type="application/json")
+        request.user = ADMIN_USER if role == ADMIN else GUEST_USER
+        request._dont_enforce_csrf_checks = True
+        try:
+            return view(request, *args)
+        except Http404:
+            return SimpleNamespace(status_code=404, content=b"")
+
+    def run_mode(self, mode):
+        from bdh_sdk import appliances as ap
+
+        ap.set_backend(self.backend(mode))
+        try:
+            for name in self.ROUTES:
+                for role in (ADMIN, GUEST):
+                    with self.subTest(mode=mode, route=name, role=role):
+                        yield name, role, self.call(name, role)
+        finally:
+            ap.set_backend(None)
+
+    def test_every_route_is_covered(self):
+        from home_appliances import urls
+
+        self.assertEqual({p.name for p in urls.urlpatterns}, set(self.ROUTES))
+
+    def test_no_hub_answer_is_ever_a_500(self):
+        for mode in ("unknown_op", "refused", "no_broker"):
+            for name, role, resp in self.run_mode(mode):
+                self.assertNotEqual(resp.status_code, 500)
+                if name in self.ADMIN_ONLY and role == GUEST:
+                    self.assertEqual(resp.status_code, 404, "admin-only pages don't exist for guests")
+                    continue
+                if role == GUEST:
+                    # SDK 0.66's state can't say what's shared, so the interim guest view never asks the hub:
+                    # an empty overview, no appliance pages. Still never a 500.
+                    self.assertIn(resp.status_code, (200, 404, 501))
+                    continue
+                if name in self.HTML:
+                    self.assertEqual(resp.status_code, 200)
+                    body = resp.content.decode()
+                    self.assertIn('data-down="1"', body)
+                    self.assertIn("Can't reach the hub right now.", visible_text(body))
+                    back = re.search(r'<a class="ha-back" href="([^"]+)">([^<]*)</a>', body)
+                    if name == "home_appliances_index":
+                        self.assertIsNone(back, "the overview has no way back")
+                    else:
+                        self.assertIsNotNone(back, "every other page keeps the way back")
+                        self.assertEqual(back.group(2), "‹ All appliances")
+                        self.assertEqual(back.group(1), reverse("home_appliances_index"))
+                elif name == "home_appliances_chart":
+                    self.assertEqual(resp.status_code, 503)
+                    self.assertIn("error", json.loads(resp.content))
+                elif name == "home_appliances_rev":
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertEqual(json.loads(resp.content)["unreachable"], True)
+                else:  # api/action: every write is M8a, plain words
+                    self.assertEqual(resp.status_code, 501)
+
+    def test_a_hub_without_history_still_draws_the_pages(self):
+        """State answers but history is an op this hub doesn't have: pages draw, charts say they couldn't load,
+        and the guard never counts it as a pass."""
+        for name, role, resp in self.run_mode("history_unknown_op"):
+            if name in self.ADMIN_ONLY and role == GUEST:
+                self.assertEqual(resp.status_code, 404)
+                continue
+            if role == GUEST and name in ("home_appliances_detail", "home_appliances_chart"):
+                self.assertEqual(resp.status_code, 404, "nothing is shared with guests on SDK 0.66's state")
+                continue
+            self.assertNotEqual(resp.status_code, 500)
+            if name in self.HTML:
+                self.assertEqual(resp.status_code, 200)
+                self.assertNotIn('data-down="1"', resp.content.decode())
+            elif name == "home_appliances_chart":
+                self.assertEqual(resp.status_code, 503)
+            elif name == "home_appliances_rev" and role == ADMIN:
+                body = json.loads(resp.content)
+                self.assertEqual(body["access"][self.KEY]["read"], True)
+                self.assertIsNone(body["access"][self.KEY]["history"], "can't say is never a pass")
+
+    def test_hubdata_maps_every_failure_to_unavailable(self):
+        """The one call path: whatever the transport raises, LiveHub raises HubUnavailable (or, for history,
+        NoAccess / Throttled for the hub's own refusals), never the raw error."""
+        from datetime import timedelta
+
+        from bdh_sdk import appliances as ap
+
+        class Broken:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def __getattr__(self, name):
+                def fail(*a, **k):
+                    raise self.exc
+                return fail
+
+        for exc in (RuntimeError("no hub"), ConnectionRefusedError(), OSError("down"), ValueError("bad json"),
+                    TypeError("bad reply"), KeyError("appliances"), ap.HubError("x", code="unknown_op"),
+                    ap.HubError("x", code="unavailable")):
+            with self.subTest(exc=repr(exc)), mock.patch.object(ap, "client", Broken(exc)):
+                live = hubdata.LiveHub()
+                with self.assertRaises(hubdata.HubUnavailable):
+                    live.view(ADMIN)
+                with self.assertRaises(hubdata.HubUnavailable):
+                    live.series("hp", "outdoor_temp", live.now - timedelta(hours=1), live.now, 60)
+        with mock.patch.object(ap, "client", object()):
+            with self.assertRaises(hubdata.HubUnavailable, msg="an SDK without the call"):
+                hubdata.LiveHub().view(ADMIN)
+
+        class Junk:
+            def state(self):
+                return {"appliances": [{"no": "key"}]}
+
+        with mock.patch.object(ap, "client", Junk()), self.assertRaises(hubdata.HubUnavailable):
+            hubdata.LiveHub().view(ADMIN)

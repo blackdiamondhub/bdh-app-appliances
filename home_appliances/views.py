@@ -73,14 +73,21 @@ def _phone(request):
     return request.GET.get("phone") == "1"
 
 
+def _down(request, view, role, back=True):
+    """The hub couldn't answer (no view at all): one centred "Can't reach the hub" state, 200, never a 500 or
+    404. Every page but the overview keeps the generic way back (never the appliance's own name or key)."""
+    ctx = _base(request, view, role)
+    ctx.update(down=True, ov=None, back=back)
+    return render(request, "home_appliances/overview.html", ctx)
+
+
 @require_GET
 def index(request):
     role = _role(request)
     hub, view = _view(request, role)
-    ctx = _base(request, view, role)
     if view is None:
-        ctx.update(down=True, ov=None)
-        return render(request, "home_appliances/overview.html", ctx)
+        return _down(request, view, role, back=False)
+    ctx = _base(request, view, role)
     ov = present.overview(view, role)
     for c in ov["cards"]:
         if c.get("spark"):
@@ -98,9 +105,7 @@ def detail(request, key):
     role = _role(request)
     _hub, view = _view(request, role)
     if view is None:
-        ctx = _base(request, view, role)
-        ctx.update(down=True, ov=None)
-        return render(request, "home_appliances/overview.html", ctx)
+        return _down(request, view, role)
     a = _appliance(view, key)
     d = present.detail(a, view, role)
     range_key = request.GET.get("range", "24h")
@@ -126,7 +131,7 @@ def changes(request, key):
         raise Http404("Admins only")
     _hub, view = _view(request, role)
     if view is None:
-        raise Http404("The hub is unavailable")
+        return _down(request, view, role)
     a = _appliance(view, key)
     tz = present.tzinfo(view)
     try:
@@ -147,7 +152,7 @@ def details(request, key):
         raise Http404("Admins only")
     _hub, view = _view(request, role)
     if view is None:
-        raise Http404("The hub is unavailable")
+        return _down(request, view, role)
     a = _appliance(view, key)
     ctx = _base(request, view, role)
     tz = present.tzinfo(view)

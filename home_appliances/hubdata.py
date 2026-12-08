@@ -371,24 +371,37 @@ class LiveHub:
         self.now = now or timezone.now()
         self.budget = budget or BUDGET
 
-    def _client(self):
-        from bdh_sdk import appliances as ap
+    def _call(self, op, *args, **kwargs):
+        """Every hub call goes through here, so no page can 500 on a hub that can't answer.
 
-        return ap.client, ap.HubError
+        A history refusal is :class:`NoAccess` / :class:`Throttled`. Anything else is :class:`HubUnavailable`
+        (the page's "Can't reach the hub" / "Couldn't load just now"): a hub without the op (``unknown_op``),
+        the broker refusing the connection, no broker at all (the SDK's in-process backend raises
+        ``RuntimeError``, e.g. under ``hub_smoke``), an SDK without the client. ``AssertionError`` passes
+        through: that is a test fake failing the test, never the hub (the SDK's own rule)."""
+        try:
+            from bdh_sdk import appliances as ap
+
+            fn = getattr(ap.client, op)
+        except Exception as exc:  # noqa: BLE001 - an SDK without the consumer client
+            raise HubUnavailable(f"appliances.{op}: no client ({exc})") from None
+        try:
+            return fn(*args, **kwargs)
+        except AssertionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - see the docstring: every failure degrades
+            code = getattr(exc, "code", None) or type(exc).__name__
+            if op == "history":
+                if code == "rate_limited":
+                    raise Throttled(str(exc)) from None
+                if code in DENIED_CODES:
+                    raise NoAccess(str(exc)) from None
+            raise HubUnavailable(f"appliances.{op}: {code}: {exc}") from None
 
     def _history(self, key, sensor, since, until, step=None, max_wait=None):
         """One ``appliances.history`` call inside the budget; refusals mapped to NoAccess / Throttled."""
-        client, HubError = self._client()
         self.budget.take(max_wait)
-        try:
-            return client.history(key, sensor, since, until, step=step)
-        except HubError as exc:
-            code = getattr(exc, "code", "error")
-            if code == "rate_limited":
-                raise Throttled(str(exc)) from None
-            if code in DENIED_CODES:
-                raise NoAccess(str(exc)) from None
-            raise HubUnavailable(str(exc)) from None
+        return self._call("history", key, sensor, since, until, step=step)
 
     def can_history(self, a):
         """A one-minute read of a sensor ``a`` reports: False if the hub refuses, None if it can't say now.
@@ -420,11 +433,17 @@ class LiveHub:
             # hub's view op (M8a-1) projects it. Never guess sharing app-side.
             return {"rev": 0, "units": hub_units.system(), "tz": tz, "now": self.now, "role": GUEST,
                     "appliances": [], "hub_incidents": [], "found": [], "unreachable": False}
-        client, HubError = self._client()
+        answer = self._call("state")
         try:
-            answer = client.state()
-        except HubError as exc:
-            raise HubUnavailable(str(exc)) from None
+            return self._map_state(answer, tz)
+        except AssertionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a reply this app can't read is "couldn't load", never a 500
+            raise HubUnavailable(f"appliances.state: unreadable reply ({type(exc).__name__}: {exc})") from None
+
+    def _map_state(self, answer, tz):
+        from bdh_sdk import units as hub_units
+
         apps = []
         for item in answer.get("appliances", ()):
             observed = item.get("observed_at")
